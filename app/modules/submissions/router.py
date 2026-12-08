@@ -10,18 +10,19 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import re
 from typing import Annotated, Optional
+from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
+from starlette.concurrency import run_in_threadpool
 
 from app.core.config import settings
 from app.core.r2_client import (
-    ALLOWED_AUDIO_EXTENSIONS,
-    ALLOWED_COVER_EXTENSIONS,
+    CONTENT_TYPE_BY_EXT,
     build_key,
-    upload_bytes,
+    resolve_ext,
+    upload_fileobj,
 )
 from app.core.supabase_client import get_service_client
 from app.modules.auth.dependencies import CurrentUser, get_current_user
@@ -66,9 +67,24 @@ async def _parse_form(request: Request, user: Optional[CurrentUser] = None) -> d
       audio_N       → album track N, uploaded, injected into songs[N-1].audio_key
       anything else → filename stored as {field}_name (e.g. evidence_name)
 
+    Validation (``resolve_ext``) accepts a known extension, an alias of one
+    (.jfif → .jpg …) or a known MIME type — the same rule as the frontend —
+    and ALL files are validated before ANY is uploaded. Uploads stream from
+    the spooled temp file (``upload_fileobj``) instead of loading into RAM.
+    Every rejection is logged with user/file/type/size context.
+
     Falls back to filename-only storage when R2 is not configured.
     """
     form = await request.form()
+    try:
+        return await _process_form(form, user)
+    finally:
+        # Release the spooled temp files (large uploads live on disk) now,
+        # instead of leaking them until garbage collection.
+        await form.close()
+
+
+async def _process_form(form, user: Optional[CurrentUser]) -> dict:
     data: dict = {}
     file_items: dict = {}  # field_key → UploadFile
 
@@ -99,65 +115,75 @@ async def _parse_form(request: Request, user: Optional[CurrentUser] = None) -> d
 
     artist_name = user.artist_name or (user.email or "unknown").split("@")[0]
     release_name = (data.get("song_title") or data.get("album_name") or "release").strip()
+    # One id per submission: all of its files share a folder, but no other
+    # submission (e.g. a resubmit of the same title) can collide with it.
+    upload_id = uuid4().hex[:8]
 
+    email = (user.email or "").lower()
+
+    def _reject(field_key: str, uf, reason: str, detail: str) -> HTTPException:
+        # Logged with full context so a "submission failed" report can be
+        # answered from Render logs alone.
+        _log.warning(
+            "submission rejected user=%s field=%s file=%r type=%r size=%s reason=%s",
+            email, field_key, uf.filename, uf.content_type, uf.size, reason,
+        )
+        return HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=detail)
+
+    # Validate EVERY file before uploading ANY, so a bad track can't leave an
+    # already-uploaded cover orphaned in R2.
+    planned: list[tuple[str, object, str, int | None]] = []  # (field, file, ext, track)
     for field_key, uf in file_items.items():
-        ext = os.path.splitext(uf.filename.lower())[1]
-        content = await uf.read()
-        if not content:
-            continue
-        ct = uf.content_type or "application/octet-stream"
-
+        track_match = re.match(r"^audio_(\d+)$", field_key)
         if field_key == "cover_art":
-            if ext not in ALLOWED_COVER_EXTENSIONS:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="Cover art must be a JPEG or PNG file.",
-                )
-            r2_key = build_key(artist_name, release_name, "cover_art", ext)
-            try:
-                upload_bytes(r2_key, content, ct)
-            except Exception as exc:
-                _log.error("R2 cover_art upload failed: %s", exc)
-                raise HTTPException(502, "Cover art upload failed. Please try again.") from exc
-            data["cover_art_key"] = r2_key
-
-        elif field_key == "audio_file":
-            if ext not in ALLOWED_AUDIO_EXTENSIONS:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="Audio must be a WAV, MP3, or FLAC file.",
-                )
-            r2_key = build_key(artist_name, release_name, "audio", ext)
-            try:
-                upload_bytes(r2_key, content, ct)
-            except Exception as exc:
-                _log.error("R2 audio upload failed: %s", exc)
-                raise HTTPException(502, "Audio upload failed. Please try again.") from exc
-            data["audio_key"] = r2_key
-
-        elif re.match(r"^audio_(\d+)$", field_key):
-            # Album track — e.g. audio_1, audio_2
-            track_num = int(re.match(r"^audio_(\d+)$", field_key).group(1))
-            if ext not in ALLOWED_AUDIO_EXTENSIONS:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail=f"Track {track_num} audio must be WAV, MP3, or FLAC.",
-                )
-            r2_key = build_key(artist_name, release_name, "audio", ext, track_number=track_num)
-            try:
-                upload_bytes(r2_key, content, ct)
-            except Exception as exc:
-                _log.error("R2 track %d upload failed: %s", track_num, exc)
-                raise HTTPException(502, f"Track {track_num} upload failed.") from exc
-            # Inject into songs list
-            songs = data.get("songs")
-            if isinstance(songs, list) and 0 < track_num <= len(songs):
-                songs[track_num - 1]["audio_key"] = r2_key
-            data[f"audio_{track_num}_key"] = r2_key
-
+            kind, label, track_num = "cover", "Cover art", None
+        elif field_key == "audio_file" or track_match:
+            track_num = int(track_match.group(1)) if track_match else None
+            kind = "audio"
+            label = f"Track {track_num} audio" if track_num else "Audio"
         else:
             # Unknown file field (e.g. evidence in claim-removal)
             data[f"{field_key}_name"] = uf.filename
+            continue
+
+        if not uf.size:
+            raise _reject(field_key, uf, "empty", f"{label} file is empty. Please choose the file again.")
+        ext = resolve_ext(uf.filename, uf.content_type, kind)
+        if ext is None:
+            allowed = "a JPEG or PNG image" if kind == "cover" else "a WAV, MP3, or FLAC file"
+            raise _reject(
+                field_key, uf, "type",
+                f"{label} must be {allowed} (got '{uf.filename}').",
+            )
+        planned.append((field_key, uf, ext, track_num))
+
+    for field_key, uf, ext, track_num in planned:
+        file_type = "cover_art" if field_key == "cover_art" else "audio"
+        r2_key = build_key(
+            artist_name, release_name, file_type, ext,
+            track_number=track_num, unique_id=upload_id,
+        )
+        ct = CONTENT_TYPE_BY_EXT.get(ext) or uf.content_type or "application/octet-stream"
+        try:
+            await run_in_threadpool(upload_fileobj, r2_key, uf.file, ct)
+        except Exception as exc:
+            _log.error(
+                "R2 upload failed user=%s field=%s key=%s size=%s: %s",
+                email, field_key, r2_key, uf.size, exc,
+            )
+            what = "Cover art" if field_key == "cover_art" else (
+                f"Track {track_num}" if track_num else "Audio")
+            raise HTTPException(502, f"{what} upload failed. Please try again.") from exc
+
+        if field_key == "cover_art":
+            data["cover_art_key"] = r2_key
+        elif track_num is None:
+            data["audio_key"] = r2_key
+        else:
+            songs = data.get("songs")
+            if isinstance(songs, list) and 0 < track_num <= len(songs) and isinstance(songs[track_num - 1], dict):
+                songs[track_num - 1]["audio_key"] = r2_key
+            data[f"audio_{track_num}_key"] = r2_key
 
     return data
 

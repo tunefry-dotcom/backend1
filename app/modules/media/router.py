@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from typing import Annotated
+from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel
@@ -29,6 +30,9 @@ class PresignRequest(BaseModel):
     content_type: str
     file_name: str
     track_number: int | None = None  # 1-based index for album tracks
+    # Optional client-chosen id so all files of one release share a folder.
+    # Omitted → a fresh id per call (files still never collide/overwrite).
+    upload_id: str | None = None
 
 
 @router.post("/presign")
@@ -89,6 +93,7 @@ async def presign_upload(
         file_type=body.file_type,
         ext=ext,
         track_number=body.track_number,
+        unique_id=(body.upload_id or "").strip() or uuid4().hex[:8],
     )
 
     # Use the actual MIME from the file extension when browser sends octet-stream

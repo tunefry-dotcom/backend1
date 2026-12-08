@@ -21,7 +21,7 @@ from starlette.concurrency import run_in_threadpool
 
 from app.core.config import settings
 from app.core.email import send_email, submission_review_email_html
-from app.core.r2_client import delete_keys, presign_get, upload_bytes
+from app.core.r2_client import delete_keys, object_exists, presign_get, upload_bytes
 from app.core.supabase_client import get_service_client
 from app.modules.billing.plans import Plan, get_spec
 from app.modules.billing.service import assign_plan
@@ -99,24 +99,23 @@ def _fetch_all_users(svc: Any) -> list:
     return users
 
 
-def _fetch_all_rows(svc: Any, table: str, columns: str) -> list:
+def _fetch_all_rows(svc: Any, table: str, columns: str, order: str | None = None) -> list:
     """Paginate through a PostgREST table to bypass the default 1 000-row cap.
 
     PostgREST returns at most 1 000 rows by default.  With 2 300+ users each
     having a subscriptions/profiles row, any plain .execute() silently drops
     the tail — meaning those users always appear as free/blank in the admin
     panel.  This function pages through with .range() until all rows are in.
+    Pass ``order`` (a column name) when page boundaries must be deterministic.
     """
     rows: list = []
     page_size = 1000
     start = 0
     while True:
-        resp = (
-            svc.table(table)
-            .select(columns)
-            .range(start, start + page_size - 1)
-            .execute()
-        )
+        query = svc.table(table).select(columns)
+        if order:
+            query = query.order(order)
+        resp = query.range(start, start + page_size - 1).execute()
         batch = resp.data or []
         rows.extend(batch)
         if len(batch) < page_size:
@@ -244,6 +243,20 @@ def _submission_keys(data: dict) -> set[str]:
     for song in (data.get("songs") or []):
         keys.add(song.get("audio_key"))
     return {k for k in keys if k}
+
+
+def _all_referenced_keys(svc: Any) -> set[str]:
+    """Every R2 key referenced by ANY submission row (all pages, not just 1000).
+
+    A bare ``select().execute()`` is silently capped at 1000 rows by
+    PostgREST, which made most keys look unreferenced and let
+    ``delete_submissions`` wipe files still used by surviving rows. Any error
+    propagates — callers must treat that as "unknown" and skip deletion.
+    """
+    referenced: set[str] = set()
+    for row in _fetch_all_rows(svc, "submissions", "id,data", order="id"):
+        referenced |= _submission_keys(row.get("data") or {})
+    return referenced
 
 
 @router.get("/submissions/{category}", dependencies=[Depends(_require_admin)])
@@ -658,15 +671,19 @@ async def delete_submissions(body: DeleteBody) -> dict:
         ) from exc
 
     # 3. Best-effort R2 cleanup — only keys no surviving submission references.
+    #    Fail closed: if the survivor scan can't complete, delete nothing
+    #    (an orphaned file is harmless; deleting a live one is not).
     if settings.r2_enabled and candidate_keys:
         try:
-            survivors = svc.table("submissions").select("data").execute().data or []
-            still_referenced: set[str] = set()
-            for s in survivors:
-                still_referenced |= _submission_keys(s.get("data") or {})
-            delete_keys(list(candidate_keys - still_referenced))
-        except Exception:
-            pass  # best-effort — never fail the delete on R2 cleanup
+            still_referenced = _all_referenced_keys(svc)
+        except Exception as exc:
+            _log.error("R2 cleanup skipped — survivor scan failed: %s", exc)
+        else:
+            orphaned = candidate_keys - still_referenced
+            try:
+                delete_keys(list(orphaned))
+            except Exception as exc:
+                _log.error("R2 cleanup failed for %d key(s): %s", len(orphaned), exc)
 
     return {"deleted": len(rows)}
 
@@ -1146,8 +1163,21 @@ async def get_download_url(key: str = Query(...)) -> dict:
         )
     if not key.strip():
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="key is required.")
+    key = key.strip()
     try:
-        url = presign_get(key.strip(), expires_in=900)
+        exists = await run_in_threadpool(object_exists, key)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Could not check file in storage: {exc}",
+        ) from exc
+    if not exists:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="File missing in storage — ask the artist to re-upload.",
+        )
+    try:
+        url = presign_get(key, expires_in=900)
         return {"url": url, "expires_in": 900}
     except Exception as exc:
         raise HTTPException(

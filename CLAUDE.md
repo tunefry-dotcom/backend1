@@ -60,7 +60,10 @@ A **list-input** `.upsert()` (bulk upserts, e.g. the Excel import's
 `test_song_stats_import.py`'s balance assertions already depend on (the fake
 upsert must not feed back into a later `recompute_balance()` read of the same
 table). `.insert()` still just records `last_insert` without mutating
-`_data`. `.is_()` (e.g. `.is_("recipient_email", "null")`) is a no-op
+`_data`. `.range(start, end)` is the one exception: it's honoured as a one-shot slice
+on the next `execute()` (without mutating `_data`), so `.range()` paging loops
+terminate and page-boundary bugs are testable.
+`.is_()` (e.g. `.is_("recipient_email", "null")`) is a no-op
 passthrough like `.eq()`/`.limit()`/`.order()` — same "the fake doesn't
 actually filter, tests must pre-supply the exact rows a real Postgrest query
 would return" rule that already applies to every other filter method.
@@ -323,6 +326,13 @@ already returns `created_at` and `data.go_live_date` verbatim.
 | POST | `/submissions/insta-link` | Instagram linking request |
 | GET | `/submissions/my` | Protected — user's own submissions |
 
+**Release upload rules (`_parse_form`, fixed 2026-12-08):**
+- **File-type check = `r2_client.resolve_ext(filename, content_type, kind)`** — accepts a known extension, an alias (`.jfif`/`.jpe` → `.jpg`, `.wave` → `.wav`, `.mpga` → `.mp3`), or else a known MIME type; the stored key uses the canonical extension. The frontend's `resolveExt()` in `src/lib/r2upload.js` implements the **identical** rule — change both together. (Before: the frontend accepted MIME-OR-extension but the backend checked extension only, so e.g. a Windows-saved `.jfif` JPEG passed in the browser and got a 400 on every retry — a paid Single Artist account had 0 submissions after 6 weeks.)
+- **All files are validated before any is uploaded** (no orphaned cover when a track is bad). Empty files → 400.
+- Uploads **stream** via `r2_client.upload_fileobj` in a threadpool (no `await uf.read()` into RAM, no event-loop blocking); the form is closed afterwards to release spooled temp files.
+- Every rejection logs `submission rejected user=… field=… file=… type=… size=… reason=…`; R2 failures log `R2 upload failed user=… key=…` — search Render logs for these when an artist reports "submission failed".
+- **Frontend errors:** the four upload pages use `readSubmissionResponse` + `submissionErrorMessage` (`src/lib/r2upload.js`), which surface FastAPI's `detail` (they previously read `err.message`, so every server error showed a generic "Submission failed"), map 401 → "session expired", and network drops → "Upload interrupted (N MB)".
+
 ### Admin (X-Admin-Secret header required)
 | Method | Path | Notes |
 |--------|------|-------|
@@ -333,14 +343,14 @@ already returns `created_at` and `data.go_live_date` verbatim.
 | DELETE | `/admin/users/{uid}` | Delete user (cascades) |
 | GET | `/admin/submissions/{category}` | Ordered by `created_at` DESC only — status never affects ordering, so a card's position stays stable across approve/decline and reload (was previously pending-first via an alphabetical status sort; removed 2026-09-01 because it sank just-reviewed cards to the bottom on every refetch). category ∈ `new-songs`, `transfer-songs`, `new-albums`, `transfer-albums`, `profile-mismatch`, `claim-removal`, `insta-link` (new/transfer are split — not combined `songs`/`albums`). Plan badge = user's **live** plan (joined from `subscriptions`), not the stored `user_plan` snapshot. Optional `?q=` (substring match on song/album title from `data` JSONB **or** `user_email`) and `?plan=` (filter by live plan; `all`/blank = no filter) — both applied server-side **after** the live-plan join and **before** pagination, so `total`/`total_pages` reflect the filtered set |
 | PATCH | `/admin/submissions/{id}` | Approve / decline; inserts new-artist-queue if approved; fires non-blocking `asyncio.create_task(send_email(...))` to artist via Resend — failure never blocks the response |
-| DELETE | `/admin/submissions` | Bulk delete; JSON body `{ids: [...]}` (single or many). Also deletes each row's R2 files (`cover_art_key`/`audio_key`/`songs[].audio_key`) — but only keys **no surviving submission still references** (R2 keys are `{artist}/{release}`-derived and not unique per row, so resubmits share objects). Returns `{deleted: N}` |
+| DELETE | `/admin/submissions` | Bulk delete; JSON body `{ids: [...]}` (single or many). Also deletes each row's R2 files (`cover_art_key`/`audio_key`/`songs[].audio_key`) — but only keys **no surviving submission still references** (pre-2026-12 R2 keys are `{artist}/{release}`-derived and not unique per row, so old resubmits share objects). The survivor scan (`_all_referenced_keys`) pages through **every** row via `_fetch_all_rows(..., order="id")` and **fails closed** — any scan error skips R2 deletion entirely (logged). **Incident 2026-12-08:** the scan used to be a bare `select().execute()`, silently capped at 1000 of 3,143 rows, so deleting a duplicate wiped files still used by a surviving row — 13 live submissions (incl. "Badhta Kaanta") lost their files; artists must re-upload (R2 has no versioning). Returns `{deleted: N}` |
 | GET | `/admin/new-artist-queue` | Pending queue entries |
 | PATCH | `/admin/new-artist-queue/{id}` | Save Spotify + Apple Music links |
 | GET | `/admin/purchases` | All paid subscriptions + revenue stats |
 | GET | `/admin/home` | Fetch CMS content |
 | PUT | `/admin/home` | Update CMS content |
 | POST | `/admin/home/artist-image` | Upload artist image to R2 (5 MB, JPEG/PNG/WebP) |
-| GET | `/admin/media/download-url` | 15-min presigned R2 GET URL for a key |
+| GET | `/admin/media/download-url` | 15-min presigned R2 GET URL for a key. HEADs the object first (`r2_client.object_exists`) → 404 "File missing in storage" instead of a URL that ends in R2's raw `NoSuchKey` XML |
 | POST | `/admin/notifications` | Admin-only; inserts a broadcast row into `public.notifications`; body `{title, body}` |
 | GET | `/admin/withdrawals` | All withdrawal requests, **pending first** then newest; each row carries the artist `snapshot` (plan/name/city/state/age) + `payout_details`. `snapshot.plan`/`plan_name` are overwritten with a **live join against `subscriptions`** (same source/pattern as `/admin/users` and `/admin/submissions`) before returning — the stored value is frozen at request time (fixed 2026-10-01; was showing every artist as Free). Returns `{requests, total_pending}` |
 | PATCH | `/admin/withdrawals/{id}` | Mark request **paid** or **declined** (`{status:"paid"\|"declined", admin_note}` — `admin_note` is **required**, 1-500 chars, shown to the artist on `/withdrawals/me`); sets `processed_at`. Paid: balance was already zeroed at request time, no balance change here. Declined: calls `recompute_balance()` for that artist — since the amount was reserved (zeroed out) but never added to `total_withdrawn`, dropping the row out of "pending" naturally releases it back into `available_balance`, same ledger-recompute pattern as `/admin/balance-adjustments`. Response includes `balance` (the recomputed object, `null` for the paid path) |
@@ -522,13 +532,15 @@ RLS summary:
 ## Cloudflare R2 file layout
 
 ```
-{sanitized_artist}/{sanitized_release}/cover_art.{ext}
-{sanitized_artist}/{sanitized_release}/audio.{ext}        # single
-{sanitized_artist}/{sanitized_release}/track_01.{ext}     # album (1-based, zero-padded)
+{sanitized_artist}/{sanitized_release}_{upload_id}/cover_art.{ext}
+{sanitized_artist}/{sanitized_release}_{upload_id}/audio.{ext}        # single
+{sanitized_artist}/{sanitized_release}_{upload_id}/track_01.{ext}     # album (1-based, zero-padded)
+{sanitized_artist}/{sanitized_release}/...                            # legacy (pre-2026-12) keys, no suffix — still valid
 home/{filename}                                            # home CMS images
 blog/{uuid4().hex}{ext}                                     # Tunefry Daily cover/inline images (flat, not nested — no artist/release grouping)
 ```
 
+- `upload_id` = `uuid4().hex[:8]`, generated **once per submission** in `_parse_form` (all of a submission's files share one folder), passed as `build_key(..., unique_id=...)`. Prevents a resubmit of the same title from sharing — or overwriting — an earlier submission's objects. `/media/presign` accepts an optional `upload_id` (else a fresh one per call).
 - `sanitize_key_part()`: lowercases, strips special chars, collapses whitespace.
 - Artist name comes from **JWT** (not request body) to prevent path traversal.
 - Presigned PUT URLs expire in 1 hour; GET in 15 minutes.

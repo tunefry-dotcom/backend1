@@ -3,7 +3,9 @@ service-layer functions without hitting a real Supabase project.
 
 Every chain method (select/eq/limit/order/range/insert/upsert/update) returns
 ``self`` so call chains of any shape work; only ``execute()`` produces a
-result, taken from whatever was queued for that table.
+result, taken from whatever was queued for that table. Filters are no-ops,
+but ``range(start, end)`` is honoured (one-shot slice on the next execute) so
+paging loops terminate and page boundaries can be tested.
 """
 
 from __future__ import annotations
@@ -35,7 +37,12 @@ class FakeQuery:
     def order(self, *a, **k):
         return self
 
-    def range(self, *a, **k):
+    def range(self, start, end, *a, **k):
+        # Mirror PostgREST paging: the next execute() returns only rows
+        # [start, end] (inclusive). Stored as a one-shot window rather than
+        # slicing _data, because the same FakeQuery is reused for every call
+        # on a table — a paging loop must still see the full set next time.
+        self._range = (start, end)
         return self
 
     def maybe_single(self, *a, **k):
@@ -87,6 +94,11 @@ class FakeQuery:
         return self
 
     def execute(self):
+        window = getattr(self, "_range", None)
+        self._range = None
+        if window is not None and isinstance(self._data, list):
+            start, end = window
+            return FakeResult(self._data[start:end + 1])
         return FakeResult(self._data)
 
 
