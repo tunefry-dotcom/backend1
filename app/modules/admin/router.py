@@ -38,7 +38,7 @@ from app.modules.blog.schemas import (
 from app.modules.blog.service import ReviewError
 from app.modules.home import service as home_service
 from app.modules.home.schemas import HomeContent
-from app.modules.earnings.service import get_balance, recompute_balance
+from app.modules.earnings.service import add_to_total_withdrawn, get_balance, recompute_balance
 from app.modules.profile import service as profile_service
 from app.modules.referrals.service import credit_referral
 from migration.platform_map import normalize_platform
@@ -561,39 +561,49 @@ class WithdrawalReviewBody(BaseModel):
 async def review_withdrawal(request_id: str, body: WithdrawalReviewBody) -> dict:
     """Mark a request as paid or declined; both require a comment shown to the artist.
 
-    Paid: balance was already zeroed at request time, so no balance change is
-    needed here (the amount stays counted as withdrawn). Declined: the amount
-    was reserved (zeroed out of available_balance) but never added to
-    total_withdrawn, so recompute_balance's pending-only subtraction naturally
-    releases it back once the row's status leaves "pending" — no manual
-    arithmetic, and total_withdrawn is untouched.
+    Only a pending request can be reviewed (409 otherwise), and the status
+    update is conditional on status='pending' so two concurrent reviews can't
+    both apply.
+
+    Paid: the amount is added to total_withdrawn. recompute_balance only
+    subtracts *pending* requests, so without this a paid amount would be
+    resurrected into available_balance by the next recompute (the 2026-12
+    double-payout incident). Declined: the amount was reserved (zeroed out of
+    available_balance) but never added to total_withdrawn, so recompute
+    releases it back once the row leaves "pending".
     """
     svc = get_service_client()
     try:
         existing_res = (svc.table("withdrawal_requests")
-                        .select("user_email").eq("id", request_id).limit(1).execute())
+                        .select("user_email,amount,status").eq("id", request_id)
+                        .limit(1).execute())
     except Exception as exc:
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY,
                             detail=f"Could not fetch withdrawal: {exc}") from exc
     existing = (existing_res.data or [None])[0]
     if not existing:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Request not found")
+    if existing.get("status") != "pending":
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT,
+                            detail=f"Request already {existing.get('status')}")
 
     try:
         resp = (svc.table("withdrawal_requests").update({
             "status": body.status,
             "admin_note": body.admin_note,
             "processed_at": datetime.now(timezone.utc).isoformat(),
-        }).eq("id", request_id).execute())
+        }).eq("id", request_id).eq("status", "pending").execute())
     except Exception as exc:
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY,
                             detail=f"Could not update withdrawal: {exc}") from exc
     if not resp.data:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Request not found")
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT,
+                            detail="Request was already processed")
 
-    balance = None
-    if body.status == "declined":
-        balance = recompute_balance((existing.get("user_email") or "").lower())
+    email = (existing.get("user_email") or "").lower()
+    if body.status == "paid":
+        add_to_total_withdrawn(email, _to_decimal(existing.get("amount")))
+    balance = recompute_balance(email)
     return {"ok": True, "request": resp.data[0], "balance": balance}
 
 

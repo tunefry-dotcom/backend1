@@ -101,6 +101,11 @@ def recompute_balance(email: str) -> dict[str, Any]:
     adjustments (migration 0012), preserves total_withdrawn (encodes
     withdrawn_baseline.json + paid requests — cannot be re-derived here), then
     subtracts pending withdrawal requests for available_balance.
+
+    Invariant: total_withdrawn = legacy baseline + Σ(paid requests). Paid
+    requests are NOT subtracted here, so review_withdrawal must add the amount
+    via add_to_total_withdrawn() at mark-paid time — otherwise every later
+    recompute resurrects already-paid money into available_balance.
     """
     svc = get_service_client()
 
@@ -169,6 +174,26 @@ def recompute_balance(email: str) -> dict[str, Any]:
         "total_withdrawn": _money(total_withdrawn),
         "available_balance": _money(avail),
     }
+
+
+def add_to_total_withdrawn(email: str, amount: Decimal) -> None:
+    """Count a just-paid withdrawal in artist_balances.total_withdrawn."""
+    svc = get_service_client()
+    res = (svc.table("artist_balances").select("total_withdrawn")
+           .eq("user_email", email).limit(1).execute())
+    rows = res.data or []
+    current = _dec(rows[0].get("total_withdrawn")) if rows else Decimal("0")
+    new_total = str(current + amount)
+    now = datetime.now(timezone.utc).isoformat()
+    if rows:
+        svc.table("artist_balances").update(
+            {"total_withdrawn": new_total, "last_updated": now}
+        ).eq("user_email", email).execute()
+    else:
+        svc.table("artist_balances").upsert(
+            {"user_email": email, "total_withdrawn": new_total, "last_updated": now},
+            on_conflict="user_email",
+        ).execute()
 
 
 def get_balance(email: str) -> dict[str, Any]:
