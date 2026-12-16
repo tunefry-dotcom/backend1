@@ -88,6 +88,10 @@ class PostSummary(BaseModel):
 class PostDetail(PostSummary):
     body: str
     cover_image_keys: list[str] = Field(default_factory=list)
+    focus_keyword: Optional[str] = None
+    meta_description: Optional[str] = None
+    image_alt: Optional[str] = None
+    updated_at: Optional[str] = None
 
 
 class PaginatedPosts(BaseModel):
@@ -110,14 +114,45 @@ class RewriteResponse(BaseModel):
     body: str
 
 
-class AdminReviewRequest(BaseModel):
+class EnhanceRequest(BaseModel):
+    title: str = Field(min_length=1, max_length=200)
+    body: str = Field(min_length=1, max_length=MAX_BODY_CHARS)
+    author_name: str = Field(default="", max_length=120)
+    focus_keyword: str = Field(default="", max_length=100)
+    post_id: Optional[str] = None
+
+
+class EnhanceResponse(BaseModel):
+    title: str
+    slug: str
+    focus_keyword: str
+    meta_description: str
+    body: str
+    checks: dict[str, bool] = Field(default_factory=dict)
+
+
+class SlugSuggestion(BaseModel):
+    slug: str
+    available: bool
+    suggestion: str
+
+
+class SeoFields(BaseModel):
+    slug: Optional[str] = Field(default=None, max_length=120)
+    focus_keyword: Optional[str] = Field(default=None, max_length=100)
+    meta_description: Optional[str] = Field(default=None, max_length=200)
+    image_alt: Optional[str] = Field(default=None, max_length=200)
+
+
+class AdminReviewRequest(SeoFields):
     status: Literal["approved", "declined"]
     admin_note: str = Field(default="", max_length=500)
     final_title: Optional[str] = Field(default=None, max_length=200)
     final_body: Optional[str] = Field(default=None, max_length=MAX_BODY_CHARS)
+    confirm_slug_change: bool = False
 
 
-class AdminTunefryPublishRequest(BaseModel):
+class AdminTunefryPublishRequest(SeoFields):
     final_title: str = Field(min_length=1, max_length=200)
     final_body: str = Field(min_length=1, max_length=MAX_BODY_CHARS)
     category: Category
@@ -145,6 +180,10 @@ class AdminPost(BaseModel):
     admin_note: str
     is_featured: bool
     is_popular: bool
+    focus_keyword: str = ""
+    meta_description: str = ""
+    image_alt: str = ""
+    previous_slugs: list[str] = Field(default_factory=list)
     reviewed_at: Optional[str] = None
     published_at: Optional[str] = None
     created_at: Optional[str] = None

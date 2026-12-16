@@ -32,10 +32,13 @@ from app.modules.blog.schemas import (
     AdminPost,
     AdminReviewRequest,
     AdminTunefryPublishRequest,
+    EnhanceRequest,
+    EnhanceResponse,
     RewriteRequest,
     RewriteResponse,
+    SlugSuggestion,
 )
-from app.modules.blog.service import ReviewError
+from app.modules.blog.service import ReviewError, SlugTaken
 from app.modules.home import service as home_service
 from app.modules.home.schemas import HomeContent
 from app.modules.earnings.service import add_to_total_withdrawn, get_balance, recompute_balance
@@ -2021,7 +2024,16 @@ _BLOG_REVIEW_ERROR_DETAIL: dict[str, str] = {
     "final_copy_required": "Both a final title and final body are required to approve.",
     "admin_note_required": "A comment is required to decline.",
     "not_approved": "Only approved posts can be featured/popular.",
+    "slug_invalid": "The URL slug may only use lowercase letters, numbers and single hyphens (max 90 characters).",
+    "slug_change_needs_confirm": "This post is live. Confirm the URL change (the old URL will redirect to the new one).",
 }
+
+
+def _slug_taken_http(exc: SlugTaken) -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_409_CONFLICT,
+        detail={"error": "slug_taken", "message": "That URL slug is already used.", "suggestion": exc.suggestion},
+    )
 
 
 def _blog_review_error_to_http(exc: ReviewError) -> HTTPException:
@@ -2057,8 +2069,12 @@ async def admin_list_blog_posts(
 
 
 @router.post("/blog/images", dependencies=[Depends(_require_admin)])
-async def admin_upload_blog_image(file: UploadFile = File(...)) -> dict[str, str]:
-    key = await blog_service.save_blog_image(file)
+async def admin_upload_blog_image(
+    file: UploadFile = File(...),
+    title: str = Form(default="", max_length=200),
+    author_name: str = Form(default=blog_service.TUNEFRY_AUTHOR, max_length=120),
+) -> dict[str, str]:
+    key = await blog_service.save_blog_image(file, author_name=author_name, title=title)
     return {"key": key}
 
 
@@ -2066,6 +2082,37 @@ async def admin_upload_blog_image(file: UploadFile = File(...)) -> dict[str, str
 async def admin_rewrite_blog_post(body: RewriteRequest) -> RewriteResponse:
     new_title, new_body = await blog_ai.rewrite_article(body.title, body.body)
     return RewriteResponse(title=new_title, body=new_body)
+
+
+@router.post("/blog/enhance", dependencies=[Depends(_require_admin)])
+async def admin_enhance_blog_post(body: EnhanceRequest) -> EnhanceResponse:
+    result = await blog_ai.enhance_article(
+        body.title,
+        body.body,
+        author_name=body.author_name,
+        focus_keyword=body.focus_keyword,
+        post_id=body.post_id,
+    )
+    return EnhanceResponse(**result)
+
+
+# Two segments on purpose: "/blog/slug-suggest" would be captured (and 422'd)
+# by the earlier GET /blog/{author_type} route.
+@router.get("/blog/slug/suggest", dependencies=[Depends(_require_admin)])
+async def admin_suggest_blog_slug(
+    title: str = Query(default="", max_length=200),
+    author_name: str = Query(default="", max_length=120),
+    slug: str = Query(default="", max_length=200),
+    exclude_id: Optional[str] = Query(default=None),
+) -> SlugSuggestion:
+    wanted = blog_service.normalize_slug(slug) if slug.strip() else blog_service.build_slug(author_name, title)
+    if not blog_service.is_valid_slug(wanted):
+        return SlugSuggestion(slug=wanted, available=False, suggestion=blog_service.build_slug(author_name, title))
+    try:
+        free = blog_service.unique_slug(wanted, exclude_id=exclude_id)
+    except Exception as exc:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=f"Could not check slug: {exc}") from exc
+    return SlugSuggestion(slug=wanted, available=free == wanted, suggestion=free)
 
 
 @router.patch("/blog/{post_id}", dependencies=[Depends(_require_admin)])
@@ -2077,7 +2124,14 @@ async def admin_review_blog_post(post_id: str, body: AdminReviewRequest) -> Admi
             admin_note=body.admin_note,
             final_title=body.final_title,
             final_body=body.final_body,
+            slug=body.slug,
+            confirm_slug_change=body.confirm_slug_change,
+            focus_keyword=body.focus_keyword,
+            meta_description=body.meta_description,
+            image_alt=body.image_alt,
         )
+    except SlugTaken as exc:
+        raise _slug_taken_http(exc) from exc
     except ReviewError as exc:
         raise _blog_review_error_to_http(exc) from exc
     except Exception as exc:
@@ -2124,7 +2178,18 @@ async def admin_publish_tunefry_post(body: AdminTunefryPublishRequest) -> AdminP
             final_body=body.final_body,
             category=body.category,
             cover_image_keys=body.cover_image_keys,
+            slug=body.slug,
+            focus_keyword=body.focus_keyword,
+            meta_description=body.meta_description,
+            image_alt=body.image_alt,
         )
+    except SlugTaken as exc:
+        raise _slug_taken_http(exc) from exc
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=_BLOG_REVIEW_ERROR_DETAIL.get(str(exc), str(exc)),
+        ) from exc
     except Exception as exc:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,

@@ -3,7 +3,7 @@ from __future__ import annotations
 from decimal import Decimal
 from typing import Annotated, Optional
 
-from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
 from fastapi.responses import RedirectResponse
 
 from app.core.config import settings
@@ -88,8 +88,12 @@ async def verify_credit_payment(
 async def upload_blog_image(
     current_user: Annotated[CurrentUser, Depends(get_current_user)],
     file: UploadFile = File(...),
+    title: str = Form(default="", max_length=200),
 ) -> dict[str, str]:
-    key = await blog_service.save_blog_image(file)
+    # The artist name comes from the session, never the request, and the
+    # email is never used: it would leak into a public file name.
+    author = current_user.artist_name or current_user.full_name or ""
+    key = await blog_service.save_blog_image(file, author_name=author, title=title)
     return {"key": key}
 
 

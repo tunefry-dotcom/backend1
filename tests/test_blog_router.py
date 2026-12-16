@@ -157,6 +157,65 @@ class AdminBlogEndpointTests(unittest.TestCase):
         self.assertEqual(body["title"], "Rewritten: Raw Title")
         self.assertEqual(body["body"], "Rewritten: Raw body")
 
+    def test_enhance_returns_keyword_targeted_fields_and_retries_on_misses(self):
+        good_body = (
+            "As akashworldwide music producer, I started in Maynaguri.\n\n"
+            "## How akashworldwide music producer work began\n\nText.\n\n## What comes next\n\n"
+            + "word " * 250
+        )
+        attempts = [
+            {"title": "Untargeted", "slug": "x", "focus_keyword": "", "meta_description": "", "body": "short"},
+            {"title": "akashworldwide music producer journey", "slug": "akashworldwide-music-producer-journey",
+             "focus_keyword": "", "meta_description": "akashworldwide music producer " + "m" * 115,
+             "body": good_body},
+        ]
+
+        async def _fake_call(prompt, content):
+            return attempts.pop(0)
+
+        blog_client = FakeClient({"blog_posts": FakeQuery(data=[])})
+        with patch.object(settings, "openai_api_key", "sk-test"), \
+             patch.object(blog_ai, "_call_openai_json", side_effect=_fake_call), \
+             patch.object(blog_service, "get_service_client", return_value=blog_client):
+            resp = self.client.post(
+                "/admin/blog/enhance",
+                json={"title": "Raw", "body": "Raw body", "author_name": "akashworldwide",
+                      "focus_keyword": "akashworldwide music producer"},
+                headers=self.headers,
+            )
+        self.assertEqual(resp.status_code, 200, resp.text)
+        body = resp.json()
+        self.assertEqual(body["slug"], "akashworldwide-music-producer-journey-blog")
+        self.assertEqual(body["focus_keyword"], "akashworldwide music producer")
+        self.assertTrue(body["checks"]["keyword_in_title"])
+        self.assertTrue(body["checks"]["keyword_in_first_sentence"])
+        self.assertTrue(body["checks"]["h2_count"])
+        self.assertEqual(attempts, [])  # the corrective retry ran
+
+    def test_slug_suggest_reports_clash(self):
+        fake = FakeClient({"blog_posts": FakeQuery(data=[{"id": "p1", "slug": "a-song-blog"}])})
+        with patch.object(blog_service, "get_service_client", return_value=fake):
+            resp = self.client.get("/admin/blog/slug/suggest", params={"author_name": "A", "title": "Song"},
+                                   headers=self.headers)
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json(), {"slug": "a-song-blog", "available": False, "suggestion": "a-song-2-blog"})
+
+    def test_approve_with_taken_slug_returns_409_with_suggestion(self):
+        rows = [
+            {"id": "p1", "status": "pending", "author_email": "a@example.com", "slug": "raw-blog",
+             "category": "informative", "author_type": "artist"},
+            {"id": "p2", "slug": "taken-blog"},
+        ]
+        fake = FakeClient({"blog_posts": FakeQuery(data=rows)})
+        with patch.object(blog_service, "get_service_client", return_value=fake):
+            resp = self.client.patch(
+                "/admin/blog/p1",
+                json={"status": "approved", "final_title": "T", "final_body": "B", "slug": "taken-blog"},
+                headers=self.headers,
+            )
+        self.assertEqual(resp.status_code, 409)
+        self.assertEqual(resp.json()["detail"]["suggestion"], "taken-2-blog")
+
 
 if __name__ == "__main__":
     unittest.main()

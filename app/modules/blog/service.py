@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import re
+import unicodedata
 from datetime import datetime, timezone
 from typing import Any, Optional
 from uuid import uuid4
@@ -17,19 +18,75 @@ _log = logging.getLogger(__name__)
 
 _TABLE = "blog_posts"
 
-ALLOWED_IMAGE_TYPES: dict[str, str] = {
-    "image/jpeg": ".jpg",
-    "image/png": ".png",
-    "image/webp": ".webp",
-}
+# WebP only: smaller files load faster (LCP) and Google indexes WebP natively.
+WEBP_CONTENT_TYPE = "image/webp"
 MAX_IMAGE_BYTES = 5 * 1024 * 1024  # 5 MB
+WEBP_ONLY_MESSAGE = "Only WebP images are allowed (they load faster and rank better). Convert JPG/PNG at squoosh.app."
 
-_SLUG_RE = re.compile(r"[^a-z0-9]+")
+# SEO columns added by migration 0018. Writes degrade without them.
+SEO_FIELDS = ("focus_keyword", "meta_description", "image_alt", "previous_slugs")
+
+SLUG_SUFFIX = "-blog"
+SLUG_MAX_LEN = 90
+_SLUG_BASE_MAX = 75
+_VALID_SLUG_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+_STOP_WORDS = frozenset(
+    "a an the of and or for to in on at by with from is are was be as into its it this that".split()
+)
+
+
+def ascii_slug(text: str) -> str:
+    norm = unicodedata.normalize("NFKD", text or "").encode("ascii", "ignore").decode()
+    return re.sub(r"[^a-z0-9]+", "-", norm.lower()).strip("-")
+
+
+def _trim_words(slug: str, max_len: int) -> str:
+    if len(slug) <= max_len:
+        return slug
+    cut = slug[:max_len]
+    return (cut.rsplit("-", 1)[0] if "-" in cut else cut).strip("-")
+
+
+def slug_stem(author_name: str, title: str) -> str:
+    """'akashworldwide' + 'The Creative Journey of an Indian Producer' →
+    'akashworldwide-creative-journey-indian-producer' (stop-words dropped from
+    the title, author words not repeated when the title already starts with them)."""
+    author = ascii_slug(author_name)
+    words = [w for w in ascii_slug(title).split("-") if w and w not in _STOP_WORDS]
+    author_words = author.split("-") if author else []
+    if author_words and words[: len(author_words)] == author_words:
+        words = words[len(author_words):]
+    stem = "-".join([*author_words, *words]) or "tunefry-daily"
+    return _trim_words(stem, _SLUG_BASE_MAX)
+
+
+def build_slug(author_name: str, title: str) -> str:
+    return f"{slug_stem(author_name, title)}{SLUG_SUFFIX}"
+
+
+def normalize_slug(raw: str) -> str:
+    """Admin- or AI-supplied slug → a valid one ending in '-blog'."""
+    slug = _trim_words(ascii_slug(raw), SLUG_MAX_LEN - len(SLUG_SUFFIX))
+    if not slug:
+        return ""
+    if not slug.endswith(SLUG_SUFFIX) and slug != SLUG_SUFFIX.strip("-"):
+        slug = f"{slug}{SLUG_SUFFIX}"
+    return slug
+
+
+def is_valid_slug(slug: str) -> bool:
+    return bool(slug) and len(slug) <= SLUG_MAX_LEN and bool(_VALID_SLUG_RE.match(slug))
 
 
 def slugify(title: str) -> str:
-    base = _SLUG_RE.sub("-", title.lower()).strip("-")[:60] or "article"
-    return f"{base}-{uuid4().hex[:6]}"
+    """Legacy helper kept for callers outside the blog flow."""
+    return build_slug("", title)
+
+
+class SlugTaken(ValueError):
+    def __init__(self, suggestion: str) -> None:
+        super().__init__("slug_taken")
+        self.suggestion = suggestion
 
 
 def _is_unique_violation(exc: Exception) -> bool:
@@ -37,23 +94,100 @@ def _is_unique_violation(exc: Exception) -> bool:
     return "duplicate key" in msg or "unique" in msg or "23505" in msg
 
 
-def _insert_with_slug(title: str, row_without_slug: dict[str, Any]) -> dict[str, Any]:
+def _is_missing_column(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return "pgrst204" in msg or ("column" in msg and ("does not exist" in msg or "could not find" in msg))
+
+
+def _without_seo(row: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in row.items() if k not in SEO_FIELDS}
+
+
+def slug_taken(slug: str, *, exclude_id: Optional[str] = None) -> bool:
+    """True if a post uses `slug` now, or used it before (old URLs redirect)."""
+    svc = get_service_client()
+    res = svc.table(_TABLE).select("id,slug").eq("slug", slug).limit(5).execute()
+    if any(r.get("slug") == slug and r.get("id") != exclude_id for r in (res.data or [])):
+        return True
+    try:
+        prev = svc.table(_TABLE).select("id,previous_slugs").contains("previous_slugs", [slug]).limit(5).execute()
+    except Exception as exc:  # noqa: BLE001 - migration 0018 not applied yet
+        _log.debug("previous_slugs lookup skipped: %s", exc)
+        return False
+    return any(slug in (r.get("previous_slugs") or []) and r.get("id") != exclude_id for r in (prev.data or []))
+
+
+def _numbered(slug: str, n: int) -> str:
+    stem = slug[: -len(SLUG_SUFFIX)] if slug.endswith(SLUG_SUFFIX) else slug
+    return f"{stem}-{n}{SLUG_SUFFIX}"
+
+
+def unique_slug(slug: str, *, exclude_id: Optional[str] = None) -> str:
+    if not slug_taken(slug, exclude_id=exclude_id):
+        return slug
+    for n in range(2, 60):
+        candidate = _numbered(slug, n)
+        if not slug_taken(candidate, exclude_id=exclude_id):
+            return candidate
+    return _numbered(slug, int(uuid4().hex[:6], 16))
+
+
+def resolve_admin_slug(raw: str, *, exclude_id: Optional[str] = None) -> str:
+    """Validate an admin-chosen slug; SlugTaken carries a free alternative."""
+    slug = normalize_slug(raw)
+    if not is_valid_slug(slug):
+        raise ValueError("slug_invalid")
+    if slug_taken(slug, exclude_id=exclude_id):
+        raise SlugTaken(unique_slug(slug, exclude_id=exclude_id))
+    return slug
+
+
+def _insert_with_slug(slug: str, row_without_slug: dict[str, Any]) -> dict[str, Any]:
     svc = get_service_client()
     last_exc: Optional[Exception] = None
-    for _ in range(3):
-        row = {**row_without_slug, "slug": slugify(title)}
+    candidate = unique_slug(slug)
+    for attempt in range(3):
+        row = {**row_without_slug, "slug": candidate}
         try:
-            res = svc.table(_TABLE).insert(row).execute()
+            try:
+                res = svc.table(_TABLE).insert(row).execute()
+            except Exception as exc:  # noqa: BLE001
+                if not _is_missing_column(exc):
+                    raise
+                row = _without_seo(row)
+                res = svc.table(_TABLE).insert(row).execute()
             data = res.data or [row]
             return data[0]
         except Exception as exc:  # noqa: BLE001 - retried below, or re-raised
             last_exc = exc
             if not _is_unique_violation(exc):
                 raise
+            candidate = _numbered(slug, attempt + 2 + int(uuid4().hex[:2], 16))
     raise RuntimeError("Could not generate a unique slug after 3 attempts.") from last_exc
 
 
-async def save_blog_image(file: UploadFile) -> str:
+def _update_row(post_id: str, update: dict[str, Any]) -> list[dict[str, Any]]:
+    svc = get_service_client()
+    try:
+        res = svc.table(_TABLE).update(update).eq("id", post_id).execute()
+    except Exception as exc:  # noqa: BLE001
+        if not _is_missing_column(exc):
+            raise
+        res = svc.table(_TABLE).update(_without_seo(update)).eq("id", post_id).execute()
+    return res.data or []
+
+
+def is_webp(data: bytes) -> bool:
+    return len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP"
+
+
+def image_key(author_name: str, title: str) -> str:
+    """blog/akashworldwide-creative-journey-indian-producer-blog-3f9a1c.webp: the
+    file name itself describes the image (Google Images reads it)."""
+    return f"blog/{build_slug(author_name, title)}-{uuid4().hex[:6]}.webp"
+
+
+async def save_blog_image(file: UploadFile, *, author_name: str = "", title: str = "") -> str:
     """Validate + upload one cover image to R2, return its key.
 
     Shared by the artist (/blog/images) and admin (/admin/blog/images) upload
@@ -65,21 +199,20 @@ async def save_blog_image(file: UploadFile) -> str:
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="R2 storage is not configured.",
         )
-    if file.content_type not in ALLOWED_IMAGE_TYPES:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Only JPEG, PNG, or WebP images are allowed.",
-        )
+    if file.content_type not in (WEBP_CONTENT_TYPE, "application/octet-stream", None, ""):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=WEBP_ONLY_MESSAGE)
     data = await file.read()
     if len(data) > MAX_IMAGE_BYTES:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="File size must not exceed 5 MB.",
         )
-    ext = ALLOWED_IMAGE_TYPES[file.content_type]
-    key = f"blog/{uuid4().hex}{ext}"
+    if not is_webp(data):
+        # A renamed .jpg/.png still fails here: the bytes decide, not the name.
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=WEBP_ONLY_MESSAGE)
+    key = image_key(author_name, title)
     try:
-        await run_in_threadpool(upload_bytes, key, data, file.content_type)
+        await run_in_threadpool(upload_bytes, key, data, WEBP_CONTENT_TYPE)
     except Exception as exc:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
@@ -90,8 +223,26 @@ async def save_blog_image(file: UploadFile) -> str:
 
 # --- Row -> response mapping ------------------------------------------------
 
+_TABLE_SEPARATOR_RE = re.compile(r"^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$")
+
+
+def plain_text(body: str) -> str:
+    """Strip the blog's markdown subset (## headings, lists, tables, **bold**)
+    so excerpts and meta descriptions read as prose."""
+    lines = []
+    for line in (body or "").splitlines():
+        if _TABLE_SEPARATOR_RE.match(line):
+            continue
+        line = re.sub(r"^\s*#{1,6}\s+", "", line)
+        line = re.sub(r"^\s*(?:[-*•]|\d+[.)])\s+", "", line)
+        line = line.strip().strip("|").replace("|", " · ")
+        lines.append(line)
+    text = " ".join(lines).replace("**", "")
+    return re.sub(r"\s+", " ", text).strip()
+
+
 def _make_excerpt(text: str, limit: int = 140) -> str:
-    text = re.sub(r"\s+", " ", text or "").strip()
+    text = plain_text(text)
     if len(text) <= limit:
         return text
     return text[:limit].rsplit(" ", 1)[0] + "…"
@@ -119,6 +270,10 @@ def to_detail(row: dict[str, Any]) -> dict[str, Any]:
         **to_summary(row),
         "body": row.get("final_body") or row.get("original_body") or "",
         "cover_image_keys": row.get("cover_image_keys") or [],
+        "focus_keyword": row.get("focus_keyword") or None,
+        "meta_description": row.get("meta_description") or None,
+        "image_alt": row.get("image_alt") or None,
+        "updated_at": row.get("updated_at"),
     }
 
 
@@ -139,6 +294,10 @@ def to_admin(row: dict[str, Any]) -> dict[str, Any]:
         "admin_note": row.get("admin_note") or "",
         "is_featured": bool(row.get("is_featured")),
         "is_popular": bool(row.get("is_popular")),
+        "focus_keyword": row.get("focus_keyword") or "",
+        "meta_description": row.get("meta_description") or "",
+        "image_alt": row.get("image_alt") or "",
+        "previous_slugs": row.get("previous_slugs") or [],
         "reviewed_at": row.get("reviewed_at"),
         "published_at": row.get("published_at"),
         "created_at": row.get("created_at"),
@@ -156,8 +315,9 @@ def create_pending_post(
     category: str,
     cover_image_key: str,
 ) -> dict[str, Any]:
+    # Provisional slug: the admin settles the final one on approval.
     row = _insert_with_slug(
-        title,
+        build_slug(author_name, title),
         {
             "author_type": "artist",
             "author_email": author_email,
@@ -167,9 +327,33 @@ def create_pending_post(
             "original_title": title,
             "original_body": body,
             "cover_image_keys": [cover_image_key],
+            "image_alt": default_image_alt(author_name, title),
         },
     )
     return to_detail(row)
+
+
+TUNEFRY_AUTHOR = "Tunefry"
+
+
+def default_image_alt(author_name: str, title: str) -> str:
+    return f"{author_name} – {title}"[:200] if author_name else title[:200]
+
+
+def _seo_update(
+    *,
+    focus_keyword: Optional[str],
+    meta_description: Optional[str],
+    image_alt: Optional[str],
+) -> dict[str, Any]:
+    update: dict[str, Any] = {}
+    if focus_keyword is not None:
+        update["focus_keyword"] = focus_keyword.strip()[:100] or None
+    if meta_description is not None:
+        update["meta_description"] = meta_description.strip()[:160] or None
+    if image_alt is not None:
+        update["image_alt"] = image_alt.strip()[:200] or None
+    return update
 
 
 def create_tunefry_post(
@@ -178,14 +362,19 @@ def create_tunefry_post(
     final_body: str,
     category: str,
     cover_image_keys: list[str],
+    slug: Optional[str] = None,
+    focus_keyword: Optional[str] = None,
+    meta_description: Optional[str] = None,
+    image_alt: Optional[str] = None,
 ) -> dict[str, Any]:
     now = datetime.now(timezone.utc).isoformat()
+    chosen = resolve_admin_slug(slug) if slug and slug.strip() else build_slug(TUNEFRY_AUTHOR, final_title)
     row = _insert_with_slug(
-        final_title,
+        chosen,
         {
             "author_type": "tunefry",
             "author_email": None,
-            "author_name": "Tunefry",
+            "author_name": TUNEFRY_AUTHOR,
             "category": category,
             "status": "approved",
             "original_title": final_title,
@@ -195,6 +384,8 @@ def create_tunefry_post(
             "cover_image_keys": cover_image_keys,
             "reviewed_at": now,
             "published_at": now,
+            "image_alt": default_image_alt(TUNEFRY_AUTHOR, final_title),
+            **_seo_update(focus_keyword=focus_keyword, meta_description=meta_description, image_alt=image_alt),
         },
     )
     return to_admin(row)
@@ -218,6 +409,11 @@ def review_post(
     admin_note: str = "",
     final_title: Optional[str] = None,
     final_body: Optional[str] = None,
+    slug: Optional[str] = None,
+    confirm_slug_change: bool = False,
+    focus_keyword: Optional[str] = None,
+    meta_description: Optional[str] = None,
+    image_alt: Optional[str] = None,
 ) -> dict[str, Any]:
     row = _get_post_row(post_id)
     if not row:
@@ -227,13 +423,15 @@ def review_post(
         "status": status_value,
         "admin_note": admin_note,
         "reviewed_at": datetime.now(timezone.utc).isoformat(),
+        **_seo_update(focus_keyword=focus_keyword, meta_description=meta_description, image_alt=image_alt),
     }
     if status_value == "approved":
         if not (final_title and final_title.strip()) or not (final_body and final_body.strip()):
             raise ReviewError("final_copy_required")
         update["final_title"] = final_title.strip()
         update["final_body"] = final_body.strip()
-        update["published_at"] = datetime.now(timezone.utc).isoformat()
+        update.update(_approval_slug(row, post_id, update["final_title"], slug, confirm_slug_change))
+        update["published_at"] = row.get("published_at") if _is_live(row) else datetime.now(timezone.utc).isoformat()
     elif status_value == "declined":
         if not admin_note.strip():
             raise ReviewError("admin_note_required")
@@ -242,10 +440,49 @@ def review_post(
         if final_body is not None:
             update["final_body"] = final_body.strip() or None
 
-    svc = get_service_client()
-    res = svc.table(_TABLE).update(update).eq("id", post_id).execute()
-    updated = (res.data or [{**row, **update}])[0]
+    updated = (_update_row(post_id, update) or [{**row, **update}])[0]
     return to_admin(updated)
+
+
+def _is_live(row: dict[str, Any]) -> bool:
+    return row.get("status") == "approved" and bool(row.get("published_at"))
+
+
+def _approval_slug(
+    row: dict[str, Any],
+    post_id: str,
+    final_title: str,
+    requested: Optional[str],
+    confirm_change: bool,
+) -> dict[str, Any]:
+    """The admin decides the URL. A post that was never public gets a fresh
+    artist-title-blog slug; a live post keeps its URL unless the admin
+    explicitly confirms a change, and then the old slug keeps redirecting."""
+    current = row.get("slug") or ""
+    live = _is_live(row)
+    if requested and requested.strip():
+        wanted = normalize_slug(requested)
+        if wanted == current:
+            return {}
+        if live and not confirm_change:
+            raise ReviewError("slug_change_needs_confirm")
+        try:
+            new_slug = resolve_admin_slug(wanted, exclude_id=post_id)
+        except ValueError as exc:
+            if isinstance(exc, SlugTaken):
+                raise
+            raise ReviewError("slug_invalid") from exc
+    elif live:
+        return {}
+    else:
+        new_slug = unique_slug(build_slug(row.get("author_name") or "", final_title), exclude_id=post_id)
+        if new_slug == current:
+            return {}
+    out: dict[str, Any] = {"slug": new_slug}
+    if live and current:
+        previous = [s for s in (row.get("previous_slugs") or []) if s != new_slug]
+        out["previous_slugs"] = [*previous, current]
+    return out
 
 
 def delete_post(post_id: str) -> None:
@@ -325,7 +562,20 @@ def get_post_by_slug(slug: str) -> Optional[dict[str, Any]]:
     svc = get_service_client()
     res = svc.table(_TABLE).select("*").eq("slug", slug).eq("status", "approved").limit(1).execute()
     rows = res.data or []
-    return to_detail(rows[0]) if rows else None
+    if rows:
+        return to_detail(rows[0])
+    # An old URL: the returned detail carries the current slug, and the
+    # frontend's SSR answers with a 301 to it.
+    try:
+        prev = (
+            svc.table(_TABLE).select("*").contains("previous_slugs", [slug])
+            .eq("status", "approved").limit(1).execute()
+        )
+    except Exception as exc:  # noqa: BLE001 - migration 0018 not applied yet
+        _log.debug("previous_slugs lookup skipped: %s", exc)
+        return None
+    moved = [r for r in (prev.data or []) if slug in (r.get("previous_slugs") or [])]
+    return to_detail(moved[0]) if moved else None
 
 
 def list_related_posts(slug: str, *, limit: int = 6) -> list[dict[str, Any]]:
