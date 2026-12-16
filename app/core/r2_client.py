@@ -188,3 +188,21 @@ def delete_keys(keys: list[str]) -> None:
         Bucket=settings.r2_bucket_name,
         Delete={"Objects": objs, "Quiet": True},
     )
+
+
+def get_object(key: str, range_header: str | None = None) -> dict:
+    """GET an object (optionally a byte range, e.g. "bytes=0-1023").
+
+    Returns boto3's response dict: ``Body`` (StreamingBody), ``ContentLength``,
+    ``ContentType``, ``ContentRange`` (only for ranged reads), ``ETag``.
+    Raises botocore ``ClientError`` (NoSuchKey / InvalidRange …). Blocking.
+    """
+    params: dict = {"Bucket": settings.r2_bucket_name, "Key": key}
+    if range_header:
+        params["Range"] = range_header
+    return _get_r2().get_object(**params)
+
+
+def head_object(key: str) -> dict:
+    """HEAD an object → boto3 response (ContentLength, ContentType, ETag). Blocking."""
+    return _get_r2().head_object(Bucket=settings.r2_bucket_name, Key=key)

@@ -69,6 +69,11 @@ class Settings(BaseSettings):
     r2_secret_access_key: str = Field(default="", validation_alias="R2_SECRET_ACCESS_KEY")
     r2_bucket_name: str = Field(default="", validation_alias="R2_BUCKET_NAME")
 
+    # Optional public base for R2 objects (a custom domain attached to the bucket,
+    # e.g. https://media.tunefry.com). Blank → review media is served through the
+    # API's own streaming proxy, GET /reviews/media/{key}.
+    r2_public_base_url: str = Field(default="", validation_alias="R2_PUBLIC_BASE_URL")
+
     @property
     def r2_enabled(self) -> bool:
         return bool(

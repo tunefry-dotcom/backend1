@@ -93,6 +93,11 @@ class FakeQuery:
             self._data = {**self._data, **row}
         return self
 
+    def delete(self, *a, **k):
+        # Records the call; rows stay queued (filters are no-ops in this fake).
+        self.deleted = True
+        return self
+
     def execute(self):
         window = getattr(self, "_range", None)
         self._range = None

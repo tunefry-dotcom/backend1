@@ -93,7 +93,8 @@ app/
     supabase_client.py        # anon / service-role / PKCE client factories
     security.py               # JWKS ES256 JWT verification (decode_token)
     email.py                  # Resend HTTP API; confirmation + reset HTML templates
-    r2_client.py              # boto3 R2 client; presign_put/presign_get; key builder
+    r2_client.py              # boto3 R2 client; presign_put/presign_get; key builder; get_object/head_object
+    spotify.py                # open.spotify.com og-tag metadata (no API key) + Spotify CDN image download
   modules/
     auth/
       router.py               # /auth/* — signup, login, logout, confirm, OAuth, reset
@@ -135,6 +136,11 @@ app/
       schemas.py               # CreditStatus, PostSummary/PostDetail, AdminPost, etc.
     notifications/
       router.py               # GET /notifications/announcements — merges broadcasts + personal rows
+    reviews/
+      router.py               # public /reviews, /reviews/{slug}, /reviews/media/{key} (Range-aware R2 stream)
+      admin.py                # /admin/reviews/* (X-Admin-Secret) — CRUD, Spotify lookup, video upload, order
+      service.py              # SEO slugs, publish rules, media_url(), artist_reviews queries
+      schemas.py              # ReviewOut (public), AdminReviewOut, create/update DTOs
     admin/
       router.py               # /admin/* (X-Admin-Secret header required) — includes /admin/blog/*
 templates/
@@ -366,6 +372,24 @@ already returns `created_at` and `data.go_live_date` verbatim.
 | PUT | `/admin/fx-rate` | Body `{usd_to_inr: "83.50"}` (Decimal string, must be `> 0` else 422). Upserts `fx_rate_settings` id=1. Every future `/admin/song-stats/import` call for any artist immediately picks up the new rate — no redeploy, no per-upload field |
 | POST | `/admin/song-stats/import` | **Bulk per-artist Excel import** — zero AI/LLM parsing, pure deterministic column matching. Multipart `file` (`.xlsx` only, ≤10 MB) + `email` (`Form`) — **no rate field**; the rate always comes from `fx_rate_settings` (fetched fresh at the top of the handler). 422 `{"error": "usd_to_inr_not_set", ...}` before touching the file if no rate was ever set. Required columns (case-insensitive): `Song, Streams, Revenue, Month, Year, Platform`; missing any → 422 naming them. `Country`/`ArtistName` optional. Rows capped at 20,000 (422 beyond that); blank rows skipped; `Month` must be a full English name; `Streams`/`Revenue`/`Year` must be numeric and non-negative (422 with the exact row number otherwise). Rows are aggregated across `Country` (grain is `song, platform, month, year` — song_stats has no country column), `Revenue` (USD) × the stored rate → INR. Songs already on file (normalized-title match) get their `submission_id`/`artist_name` reused and are updated; unrecognized titles are inserted new, with `submission_id` best-effort resolved from this email's `submissions` (same title-fallback `admin_list_artist_submissions` already uses) and `artist_name` taken from the email's existing song_stats or, failing that, the file's own `ArtistName` column. Written via the same idempotent `song_stats.upsert(..., on_conflict="user_email,song_title,platform,period_month,period_year")` the manual-add endpoint uses — re-uploading the same file/month overwrites cleanly, never double-counts. Calls `recompute_balance()` afterward. Returns `{"imported": {songs_new, songs_updated, rows_written, total_streams, total_revenue_inr}, "rows": [...], "balance": {...}, "warnings": [...]}` — `warnings` fires when the file's `ArtistName` doesn't normalize-match the artist_name already on record for this email (wrong-file-wrong-account sanity check) |
 
+### Artist reviews (home "Our Artists & Projects" + "Trusted by thousands", /reviews pages)
+| Method | Path | Notes |
+|--------|------|-------|
+| GET | `/reviews?kind=` | Public — published rows of `artist_reviews`, `sort_order` ASC; `kind` ∈ `showcase`/`quote`. Returns `[]` (not 500) if migration 0017 hasn't run. `Cache-Control: public, max-age=60` |
+| GET | `/reviews/{slug}` | Public — 404 unless published |
+| GET/HEAD | `/reviews/media/{key:path}` | Public — **streams** the R2 object (not a presigned redirect) so review videos/images have a stable, crawlable URL for Google's `VideoObject.contentUrl`. Passes `Range` through (206 + `Content-Range`, 416 on bad range), `Accept-Ranges: bytes`, 1-day cache. Only `reviews/` keys; anything else → 404 |
+| POST | `/admin/reviews/spotify-lookup` | Admin — body `{url, kind}` → `{kind, url, name, artist_name, image_url}`. `showcase` needs a **track** link, `quote` an **artist** link (422 with a readable message otherwise) |
+| GET | `/admin/reviews` | Admin — every row (both kinds, drafts included). 503 with "run migration 0017" if the table is missing |
+| POST | `/admin/reviews` | Admin — creates a **draft**. Looks up Spotify, builds the SEO slug `{artist}-tunefry-review` (`-2`, `-3` on clash; non-Latin names fall back to the track name, then `artist-{hex8}`), copies the Spotify cover (showcase) or profile photo (quote) into R2 as `reviews/{slug}.jpg` / `reviews/{slug}-spotify-profile.jpg`. If the copy fails (or R2 is off) the Spotify CDN URL is stored in the key column instead — `media_url()` passes full URLs through |
+| PATCH | `/admin/reviews/{id}` | Admin — partial update (`clear_rating` to null the rating; `spotify_url` re-fetches and overwrites the image under the same name). **Slug never changes** (stable URLs). Publishing is validated by `publish_problem()`: showcase needs artist name + cover + video + ≥40 chars of quote/transcript (each review is its own indexable page — a video alone is thin content); quote needs name + ≥20 chars. Editing a live row may not make it unpublishable. First publish sets `published_at` |
+| POST | `/admin/reviews/{id}/video` | Admin — multipart `file` (mp4/m4v/webm/mov by extension or MIME, ≤200 MB) + optional `duration_s` (read from `<video>` metadata in the admin browser; no ffmpeg server-side). Streams via `upload_fileobj` in a threadpool (same path as WAV submissions — no R2 CORS dependency). Key = `reviews/{slug}{ext}`; an old key with a different extension is deleted |
+| PUT | `/admin/reviews/order` | Admin — `{ids: [...]}` → `sort_order` = index |
+| DELETE | `/admin/reviews/{id}` | Admin — deletes the row, then best-effort `delete_keys` for its `reviews/` objects (keys are unique per slug, never shared; Spotify-URL fallbacks are skipped) |
+
+**SEO model (researched 2026-12-16):** Google's review-snippet policy makes reviews a business hosts about itself ("self-serving", `Organization`/`LocalBusiness` as `itemReviewed`) **ineligible for star rich results** — no penalty, just no stars. So the frontend never emits `AggregateRating`; the value is the per-artist indexable page (`/reviews/{slug}`, title `{Artist} Tunefry Review: Video Testimonial`), `VideoObject` (video results; needs a stable `contentUrl`, hence the streaming proxy / `R2_PUBLIC_BASE_URL`), `Review`+`Person(sameAs: Spotify)` entities, and `<video:video>` entries in `/sitemap.xml`. Stars in Google need third-party reviews (Google Business Profile, Trustpilot). Spotify metadata uses public `og:` tags (track: `og:description` = "Artist · Album · Song · Year") because the Web API's client-credentials access is being phased out (Premium-only dev mode since Feb 2026). Only `open.spotify.com` pages and `i.scdn.co`/`*.spotifycdn.com` images are ever fetched (SSRF guard).
+
+Frontend: `src/lib/reviews.js`, `src/seo/reviewSeo.js` (titles/meta/JSON-LD, unit-tested), `src/components/ArtistFlipCard.jsx` + `QuoteCard.jsx`, pages `Reviews.jsx` (`/reviews`) and `ReviewPage.jsx` (`/reviews/:slug`), admin `src/pages/admin/ReviewsManager.jsx` (two instances in `MasterHomeView`). Home falls back to legacy `home_content.artists`, then placeholders, until a showcase review is published; the quote section falls back to the old hard-coded six.
+
 ### Notifications
 | Method | Path | Notes |
 |--------|------|-------|
@@ -519,6 +543,7 @@ All migrations are SQL files run once manually in Supabase SQL editor:
 | `0014_notifications_targeting.sql` | Additive: `public.notifications.recipient_email TEXT` (nullable) + index on `(recipient_email, created_at DESC)`. `NULL` = existing broadcast behavior (shown to everyone), unchanged for every pre-migration row; non-null = personal notice shown only to that one email — used by blog approve/decline. See `GET /notifications/announcements` under Notifications endpoints. |
 | `0015_blog_publish_credits.sql` | `public.blog_publish_credits` — live per-user ledger, `user_email` PK, `free_article_used` boolean (default false), `credits_remaining` integer (default 0), `updated_at`; read-modify-write on submit/purchase, same no-distributed-locking convention as `recompute_balance()`. `public.blog_credit_purchases` — immutable audit ledger (same pattern as `referral_earnings`/`balance_adjustments`): `user_email`, `razorpay_order_id`, `razorpay_payment_id` **UNIQUE** (the replay guard — a duplicate verify call hits a unique-violation before any credit is granted twice), `pack` (`single`\|`bundle_20`), `amount_inr`, `credits_granted`, `created_at`; index on `(user_email, created_at DESC)`. Both tables RLS: authenticated reads own rows only; all writes service-role only. |
 | `0016_subscription_amount_paid.sql` | Additive: `subscriptions.amount_paid_inr numeric` + `discount_pct integer` (what the buyer actually paid after the Diwali offer). Idempotent (`add column if not exists`). |
+| `0017_artist_reviews.sql` | `public.artist_reviews` — home flip cards (`kind='showcase'`: track link/name, `cover_image_key`, genre, city, `video_key`/`video_content_type`/`video_duration_s`) and quote cards (`kind='quote'`: `artist_spotify_url`, `artist_image_key`, role) sharing `slug` (UNIQUE, `{artist}-tunefry-review`), `is_published`, `sort_order`, `review_text`, `rating` (1–5, nullable), `published_at`. Index `(kind, is_published, sort_order)`. RLS: anon/authenticated read published rows only; service-role writes. Idempotent. Until it is run, public `/reviews` returns `[]` and the home page shows its fallbacks. |
 
 RLS summary:
 - `subscriptions`: user reads own row; service-role writes only.
@@ -528,6 +553,7 @@ RLS summary:
 - `submissions`: service-role read/write only.
 - `blog_posts`: authenticated reads own rows or any approved row; anon reads approved rows only; service-role writes only.
 - `blog_publish_credits` / `blog_credit_purchases`: user reads own rows (by JWT email); service-role writes only.
+- `artist_reviews`: anon/authenticated read published rows; service-role writes only.
 
 ## Cloudflare R2 file layout
 
@@ -538,6 +564,9 @@ RLS summary:
 {sanitized_artist}/{sanitized_release}/...                            # legacy (pre-2026-12) keys, no suffix — still valid
 home/{filename}                                            # home CMS images
 blog/{uuid4().hex}{ext}                                     # Tunefry Daily cover/inline images (flat, not nested — no artist/release grouping)
+reviews/{slug}.{mp4|webm|mov}                               # artist-review testimonial video (slug = {artist}-tunefry-review, SEO file name)
+reviews/{slug}.jpg                                          # showcase card cover (copied from Spotify)
+reviews/{slug}-spotify-profile.jpg                          # quote card artist photo (copied from Spotify)
 ```
 
 - `upload_id` = `uuid4().hex[:8]`, generated **once per submission** in `_parse_form` (all of a submission's files share one folder), passed as `build_key(..., unique_id=...)`. Prevents a resubmit of the same title from sharing — or overwriting — an earlier submission's objects. `/media/presign` accepts an optional `upload_id` (else a fresh one per call).
@@ -621,6 +650,7 @@ See `.env.example`. All required for production:
 | `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET` | Payment processing (live keys) |
 | `PAYMENT_AMOUNT_DIVISOR` | `1` = full price; `100` = 1/100th for QA |
 | `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_BUCKET_NAME` | R2 file storage |
+| `R2_PUBLIC_BASE_URL` | Optional. Custom domain attached to the R2 bucket (e.g. `https://media.tunefry.com`). When set, artist-review media URLs point there (CDN); blank → `{OAUTH_CALLBACK_BASE_URL}/reviews/media/{key}` streaming proxy. Only keys are stored, so switching needs no data change |
 | `ADMIN_SECRET` | `X-Admin-Secret` header value for `/admin/*` — use a strong random secret (≥32 chars), not a memorable password |
 | `DEV_AUTH_ENABLED` | `true` to enable dev-only endpoints (default false → 404) |
 | `OPENAI_API_KEY` | Tunefry Daily admin-triggered rewrite (`POST /admin/blog/rewrite`). Blank → `openai_enabled` false → 503. **Never paste a live key into chat/commits** — generate fresh via the OpenAI dashboard, set only as an env var. |
