@@ -192,6 +192,40 @@ class AdminBlogEndpointTests(unittest.TestCase):
         self.assertTrue(body["checks"]["h2_count"])
         self.assertEqual(attempts, [])  # the corrective retry ran
 
+    def test_edit_published_artist_post_saves_without_notifying_the_artist(self):
+        row = {
+            "id": "p1", "status": "approved", "published_at": "2026-01-01T00:00:00+00:00",
+            "author_type": "artist", "author_email": "artist@example.com", "author_name": "A",
+            "category": "informative", "slug": "a-old-blog", "cover_image_keys": ["blog/a.webp"],
+            "original_title": "Raw", "original_body": "Raw body", "admin_note": "",
+        }
+        blog_client = FakeClient({"blog_posts": FakeQuery(data=[row])})
+        notif_client = FakeClient({"notifications": FakeQuery(data=[])})
+        with patch.object(blog_service, "get_service_client", return_value=blog_client), \
+             patch.object(admin_router, "get_service_client", return_value=notif_client):
+            resp = self.client.patch(
+                "/admin/blog/p1/edit",
+                json={"final_title": "Edited", "final_body": "Edited body", "category": "success_story",
+                      "cover_image_keys": ["blog/a.webp"], "meta_description": "m"},
+                headers=self.headers,
+            )
+        self.assertEqual(resp.status_code, 200, resp.text)
+        body = resp.json()
+        self.assertEqual(body["final_title"], "Edited")
+        self.assertEqual(body["category"], "success_story")
+        self.assertEqual(body["status"], "approved")
+        self.assertFalse(hasattr(notif_client.table("notifications"), "last_insert"))
+
+    def test_edit_requires_the_admin_secret_and_a_published_post(self):
+        payload = {"final_title": "T", "final_body": "B", "category": "informative",
+                   "cover_image_keys": ["blog/a.webp"]}
+        self.assertEqual(self.client.patch("/admin/blog/p1/edit", json=payload,
+                                           headers={"X-Admin-Secret": "wrong"}).status_code, 403)
+        fake = FakeClient({"blog_posts": FakeQuery(data=[{"id": "p1", "status": "pending"}])})
+        with patch.object(blog_service, "get_service_client", return_value=fake):
+            resp = self.client.patch("/admin/blog/p1/edit", json=payload, headers=self.headers)
+        self.assertEqual(resp.status_code, 400)
+
     def test_slug_suggest_reports_clash(self):
         fake = FakeClient({"blog_posts": FakeQuery(data=[{"id": "p1", "slug": "a-song-blog"}])})
         with patch.object(blog_service, "get_service_client", return_value=fake):

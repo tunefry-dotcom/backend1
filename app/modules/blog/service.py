@@ -262,6 +262,7 @@ def to_summary(row: dict[str, Any]) -> dict[str, Any]:
         "is_featured": bool(row.get("is_featured")),
         "is_popular": bool(row.get("is_popular")),
         "published_at": row.get("published_at"),
+        "updated_at": row.get("updated_at"),
     }
 
 
@@ -300,6 +301,7 @@ def to_admin(row: dict[str, Any]) -> dict[str, Any]:
         "previous_slugs": row.get("previous_slugs") or [],
         "reviewed_at": row.get("reviewed_at"),
         "published_at": row.get("published_at"),
+        "updated_at": row.get("updated_at"),
         "created_at": row.get("created_at"),
     }
 
@@ -444,6 +446,57 @@ def review_post(
     return to_admin(updated)
 
 
+def edit_post(
+    post_id: str,
+    *,
+    final_title: str,
+    final_body: str,
+    category: str,
+    cover_image_keys: list[str],
+    slug: Optional[str] = None,
+    confirm_slug_change: bool = False,
+    focus_keyword: Optional[str] = None,
+    meta_description: Optional[str] = None,
+    image_alt: Optional[str] = None,
+) -> dict[str, Any]:
+    """Edit a PUBLISHED post in place. Unlike review_post this never changes
+    status/published_at/flags, never notifies the artist, and can change the
+    category and images. updated_at has no DB trigger, so it is set here (it
+    feeds dateModified and the sitemap's <lastmod>)."""
+    row = _get_post_row(post_id)
+    if not row:
+        raise ReviewError("not_found")
+    if row.get("status") != "approved":
+        raise ReviewError("not_editable")
+    title = (final_title or "").strip()
+    body = (final_body or "").strip()
+    if not title or not body:
+        raise ReviewError("final_copy_required")
+    keys = list(cover_image_keys or [])
+    if not 1 <= len(keys) <= 2 or any(not str(k).startswith("blog/") for k in keys):
+        raise ReviewError("invalid_images")
+
+    update: dict[str, Any] = {
+        "final_title": title,
+        "final_body": body,
+        "category": category,
+        "cover_image_keys": keys,
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+        **_seo_update(focus_keyword=focus_keyword, meta_description=meta_description, image_alt=image_alt),
+        **_approval_slug(row, post_id, title, slug, confirm_slug_change),
+    }
+    updated = (_update_row(post_id, update) or [{**row, **update}])[0]
+
+    # Blog image keys are unique per upload, never shared across rows.
+    removed = [k for k in (row.get("cover_image_keys") or []) if k not in keys]
+    if removed and settings.r2_enabled:
+        try:
+            delete_keys(removed)
+        except Exception as exc:  # noqa: BLE001 - best-effort cleanup
+            _log.warning("Could not delete replaced R2 keys for blog post %s: %s", post_id, exc)
+    return to_admin(updated)
+
+
 def _is_live(row: dict[str, Any]) -> bool:
     return row.get("status") == "approved" and bool(row.get("published_at"))
 
@@ -461,6 +514,10 @@ def _approval_slug(
     current = row.get("slug") or ""
     live = _is_live(row)
     if requested and requested.strip():
+        # Legacy slugs ("title-a1b2c3") don't end in "-blog": normalising them
+        # would look like a URL change, so compare the raw value first.
+        if requested.strip() == current:
+            return {}
         wanted = normalize_slug(requested)
         if wanted == current:
             return {}

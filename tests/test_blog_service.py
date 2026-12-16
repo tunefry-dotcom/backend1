@@ -297,6 +297,82 @@ class ReviewPostTests(unittest.TestCase):
         self.assertEqual(result["admin_note"], "Not on-brand")
 
 
+class EditPostTests(unittest.TestCase):
+    LIVE = {
+        "id": "p1", "status": "approved", "published_at": "2026-01-01T00:00:00+00:00",
+        "author_type": "tunefry", "author_name": "Tunefry", "category": "informative",
+        "slug": "old-x1y2z3", "final_title": "Old", "final_body": "Old body",
+        "cover_image_keys": ["blog/old-a.webp", "blog/old-b.webp"], "is_featured": True,
+    }
+
+    def _edit(self, row=None, **kw):
+        client = FakeClient({"blog_posts": FakeQuery(data=[dict(row or self.LIVE)])})
+        args = dict(final_title="New", final_body="New body", category="song_release",
+                    cover_image_keys=["blog/old-a.webp"])
+        args.update(kw)
+        with patch.object(blog_service, "get_service_client", return_value=client), \
+             patch.object(blog_service, "settings", SimpleNamespace(r2_enabled=True)), \
+             patch.object(blog_service, "delete_keys") as deleted:
+            result = blog_service.edit_post("p1", **args)
+        return result, client, deleted
+
+    def test_edits_in_place_and_stamps_updated_at(self):
+        result, client, _ = self._edit()
+        self.assertEqual(result["final_title"], "New")
+        self.assertEqual(result["category"], "song_release")
+        self.assertEqual(result["status"], "approved")
+        self.assertEqual(result["published_at"], "2026-01-01T00:00:00+00:00")
+        self.assertTrue(result["is_featured"])
+        self.assertIsNotNone(result["updated_at"])
+        update = client.table("blog_posts").last_update
+        for untouched in ("status", "published_at", "is_featured", "author_name", "original_title"):
+            self.assertNotIn(untouched, update)
+
+    def test_url_is_kept_by_default_and_when_the_same_slug_is_sent(self):
+        result, _, _ = self._edit()
+        self.assertEqual(result["slug"], "old-x1y2z3")
+        result, _, _ = self._edit(slug="old-x1y2z3")  # legacy slug (no -blog suffix) sent back unchanged
+        self.assertEqual(result["slug"], "old-x1y2z3")
+        self.assertEqual(result["previous_slugs"], [])
+
+    def test_new_slug_needs_confirm_then_keeps_the_old_one_redirecting(self):
+        with self.assertRaises(blog_service.ReviewError) as ctx:
+            self._edit(slug="fresh")
+        self.assertEqual(str(ctx.exception), "slug_change_needs_confirm")
+        result, _, _ = self._edit(slug="fresh", confirm_slug_change=True)
+        self.assertEqual(result["slug"], "fresh-blog")
+        self.assertEqual(result["previous_slugs"], ["old-x1y2z3"])
+
+    def test_removed_images_are_deleted_kept_ones_are_not(self):
+        _, _, deleted = self._edit(cover_image_keys=["blog/old-a.webp", "blog/new-c.webp"])
+        deleted.assert_called_once_with(["blog/old-b.webp"])
+        _, _, deleted = self._edit(cover_image_keys=["blog/old-a.webp", "blog/old-b.webp"])
+        deleted.assert_not_called()
+
+    def test_only_published_posts_can_be_edited(self):
+        for state in ("pending", "declined"):
+            with self.assertRaises(blog_service.ReviewError) as ctx:
+                self._edit({**self.LIVE, "status": state})
+            self.assertEqual(str(ctx.exception), "not_editable")
+
+    def test_validation(self):
+        with self.assertRaises(blog_service.ReviewError) as ctx:
+            self._edit(final_title="  ")
+        self.assertEqual(str(ctx.exception), "final_copy_required")
+        for keys in ([], ["x/evil.webp"], ["blog/a.webp", "blog/b.webp", "blog/c.webp"]):
+            with self.assertRaises(blog_service.ReviewError) as ctx:
+                self._edit(cover_image_keys=keys)
+            self.assertEqual(str(ctx.exception), "invalid_images")
+
+    def test_unknown_post(self):
+        client = FakeClient({"blog_posts": FakeQuery(data=[])})
+        with patch.object(blog_service, "get_service_client", return_value=client):
+            with self.assertRaises(blog_service.ReviewError) as ctx:
+                blog_service.edit_post("nope", final_title="T", final_body="B", category="informative",
+                                       cover_image_keys=["blog/a.webp"])
+        self.assertEqual(str(ctx.exception), "not_found")
+
+
 class SetFlagsTests(unittest.TestCase):
     def test_unknown_post_raises_not_found(self):
         client = FakeClient({"blog_posts": FakeQuery(data=[])})

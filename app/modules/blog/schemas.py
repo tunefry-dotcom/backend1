@@ -83,6 +83,7 @@ class PostSummary(BaseModel):
     is_featured: bool
     is_popular: bool
     published_at: Optional[str] = None
+    updated_at: Optional[str] = None
 
 
 class PostDetail(PostSummary):
@@ -91,7 +92,6 @@ class PostDetail(PostSummary):
     focus_keyword: Optional[str] = None
     meta_description: Optional[str] = None
     image_alt: Optional[str] = None
-    updated_at: Optional[str] = None
 
 
 class PaginatedPosts(BaseModel):
@@ -159,6 +159,14 @@ class AdminTunefryPublishRequest(SeoFields):
     cover_image_keys: list[str] = Field(min_length=1, max_length=2)
 
 
+class EditPostRequest(SeoFields):
+    final_title: str = Field(min_length=1, max_length=200)
+    final_body: str = Field(min_length=1, max_length=MAX_BODY_CHARS)
+    category: Category
+    cover_image_keys: list[str] = Field(min_length=1, max_length=2)
+    confirm_slug_change: bool = False
+
+
 class AdminFlagsRequest(BaseModel):
     is_featured: Optional[bool] = None
     is_popular: Optional[bool] = None
@@ -186,4 +194,5 @@ class AdminPost(BaseModel):
     previous_slugs: list[str] = Field(default_factory=list)
     reviewed_at: Optional[str] = None
     published_at: Optional[str] = None
+    updated_at: Optional[str] = None
     created_at: Optional[str] = None

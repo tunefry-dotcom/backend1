@@ -32,6 +32,7 @@ from app.modules.blog.schemas import (
     AdminPost,
     AdminReviewRequest,
     AdminTunefryPublishRequest,
+    EditPostRequest,
     EnhanceRequest,
     EnhanceResponse,
     RewriteRequest,
@@ -2024,6 +2025,8 @@ _BLOG_REVIEW_ERROR_DETAIL: dict[str, str] = {
     "final_copy_required": "Both a final title and final body are required to approve.",
     "admin_note_required": "A comment is required to decline.",
     "not_approved": "Only approved posts can be featured/popular.",
+    "not_editable": "Only published posts can be edited here. Review pending posts from their review card.",
+    "invalid_images": "A post needs 1 or 2 uploaded blog images.",
     "slug_invalid": "The URL slug may only use lowercase letters, numbers and single hyphens (max 90 characters).",
     "slug_change_needs_confirm": "This post is live. Confirm the URL change (the old URL will redirect to the new one).",
 }
@@ -2153,6 +2156,34 @@ async def admin_review_blog_post(post_id: str, body: AdminReviewRequest) -> Admi
             "Your Tunefry Daily article was declined",
             body.admin_note,
         )
+    return AdminPost(**row)
+
+
+@router.patch("/blog/{post_id}/edit", dependencies=[Depends(_require_admin)])
+async def admin_edit_blog_post(post_id: str, body: EditPostRequest) -> AdminPost:
+    """Edit a published post in place (no status change, no artist notification)."""
+    try:
+        row = blog_service.edit_post(
+            post_id,
+            final_title=body.final_title,
+            final_body=body.final_body,
+            category=body.category,
+            cover_image_keys=body.cover_image_keys,
+            slug=body.slug,
+            confirm_slug_change=body.confirm_slug_change,
+            focus_keyword=body.focus_keyword,
+            meta_description=body.meta_description,
+            image_alt=body.image_alt,
+        )
+    except SlugTaken as exc:
+        raise _slug_taken_http(exc) from exc
+    except ReviewError as exc:
+        raise _blog_review_error_to_http(exc) from exc
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Could not save post: {exc}",
+        ) from exc
     return AdminPost(**row)
 
 
