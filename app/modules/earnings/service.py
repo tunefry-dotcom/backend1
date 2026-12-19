@@ -224,12 +224,53 @@ def get_balance(email: str) -> dict[str, Any]:
     }
 
 
-def get_earnings_summary(email: str) -> dict[str, Any]:
-    """Totals + per-song rollup for the Stats page."""
+def _period_index(r: dict[str, Any]) -> Optional[int]:
+    """Absolute month number (year*12 + month-1) for a song_stats row, or None."""
+    m = _MONTH_ORDER.get(r.get("period_month") or "")
+    y = r.get("period_year")
+    if not m or not y:
+        return None
+    return int(y) * 12 + (m - 1)
+
+
+def _window(rows: list[dict[str, Any]], months: int) -> tuple[list[dict[str, Any]], Optional[dict[str, Any]]]:
+    """Rows inside the trailing ``months``-month window + the resolved period.
+
+    The window ends at the artist's LATEST month with data (not today's date):
+    data lands months after the fact, so "last 3 months" anchored to today would
+    usually be empty. Rows with an unparseable period are dropped from a
+    filtered view (they can't be placed in a window).
+    """
+    idx = [i for i in (_period_index(r) for r in rows) if i is not None]
+    if not idx:
+        return [], None
+    end = max(idx)
+    start = end - months + 1
+    kept = [r for r in rows if (i := _period_index(r)) is not None and start <= i <= end]
+
+    def _ym(i: int) -> dict[str, Any]:
+        names = sorted(_MONTH_ORDER, key=_MONTH_ORDER.get)
+        return {"month": names[i % 12], "year": i // 12}
+
+    first = min((i for r in kept if (i := _period_index(r)) is not None), default=end)
+    return kept, {"months": months, "from": _ym(first), "to": _ym(end)}
+
+
+def get_earnings_summary(email: str, months: Optional[int] = None) -> dict[str, Any]:
+    """Totals + per-song rollup for the Stats page.
+
+    ``months`` (optional) restricts every figure to the trailing N months ending
+    at the artist's latest month with data; the response then carries ``period``.
+    A filtered ``total_revenue`` is song royalties only — referral bonuses have
+    no month, so they are folded in for the all-time view only.
+    """
     try:
         rows = _fetch_song_stats(email)
     except Exception:
         rows = []
+    period: Optional[dict[str, Any]] = None
+    if months:
+        rows, period = _window(rows, months)
 
     songs: dict[tuple, dict] = {}
     total_streams = 0
@@ -301,7 +342,8 @@ def get_earnings_summary(email: str) -> dict[str, Any]:
     # with artist_balances.total_earned (which already includes them via
     # recompute_balance) — otherwise available_balance and total_revenue
     # would disagree on the same dashboard.
-    total_revenue += _sum_referral_earnings(get_service_client(), email)
+    if not months:
+        total_revenue += _sum_referral_earnings(get_service_client(), email)
 
     balance = get_balance(email)
     return {
@@ -311,6 +353,7 @@ def get_earnings_summary(email: str) -> dict[str, Any]:
         "monthly": monthly,
         "platforms": platforms,
         "songs": song_list,
+        "period": period,
     }
 
 

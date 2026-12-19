@@ -39,8 +39,15 @@ def _age_from_dob(dob: Any) -> int | None:
 
 
 @router.get("/earnings/me")
-async def my_earnings(user: Annotated[CurrentUser, Depends(get_current_user)]) -> dict:
-    return service.get_earnings_summary(_email(user))
+async def my_earnings(
+    user: Annotated[CurrentUser, Depends(get_current_user)],
+    months: int | None = None,
+) -> dict:
+    # Optional trailing-N-month window (anchored to the artist's latest data
+    # month). Out-of-range values are ignored -> all time, never a 422.
+    if months is not None and not (1 <= months <= 60):
+        months = None
+    return service.get_earnings_summary(_email(user), months)
 
 
 @router.get("/earnings/balance")
