@@ -31,6 +31,9 @@ class FakeQuery:
     def is_(self, *a, **k):
         return self
 
+    def in_(self, *a, **k):
+        return self
+
     def contains(self, *a, **k):
         return self
 

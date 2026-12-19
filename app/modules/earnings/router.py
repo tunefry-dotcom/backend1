@@ -48,6 +48,18 @@ async def my_balance(user: Annotated[CurrentUser, Depends(get_current_user)]) ->
     return service.get_balance(_email(user))
 
 
+@router.get("/earnings/releases")
+async def my_release_rollups(user: Annotated[CurrentUser, Depends(get_current_user)]) -> dict:
+    return service.get_release_rollups(_email(user))
+
+
+@router.get("/earnings/tracks/detail")
+async def track_earnings(
+    title: str, user: Annotated[CurrentUser, Depends(get_current_user)],
+) -> dict:
+    return service.get_track_detail(_email(user), title)
+
+
 @router.get("/earnings/songs/{submission_id}")
 async def song_earnings(
     submission_id: str, user: Annotated[CurrentUser, Depends(get_current_user)],

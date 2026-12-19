@@ -16,6 +16,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Any, Optional
 
 from app.core.supabase_client import get_service_client
+from app.modules.earnings.matching import match_titles
 
 MIN_WITHDRAWAL = Decimal("1500")
 
@@ -313,25 +314,76 @@ def get_earnings_summary(email: str) -> dict[str, Any]:
     }
 
 
-def get_song_detail(email: str, submission_id: str) -> dict[str, Any]:
-    """Platform-group breakdown + monthly trend for one release (by submission_id)."""
-    svc = get_service_client()
-    try:
-        resp = (svc.table("song_stats")
-                .select("platform_group,period_month,period_year,streams,revenue,song_title")
-                .eq("user_email", email).eq("submission_id", submission_id)
-                .execute())
-        rows = resp.data or []
-    except Exception:
-        rows = []
+_RELEASE_TYPES = ("new_song", "transfer_song", "new_album", "transfer_album")
 
+
+def _fetch_releases(email: str) -> list[dict[str, Any]]:
+    """This artist's song/album submissions (one artist's set is small)."""
+    try:
+        resp = (
+            get_service_client().table("submissions")
+            .select("id,submission_type,status,data")
+            .eq("user_email", email)
+            .in_("submission_type", list(_RELEASE_TYPES))
+            .execute()
+        )
+        return resp.data or []
+    except Exception:
+        return []
+
+
+def _title_bindings(rows: list[dict[str, Any]], releases: list[dict[str, Any]]) -> dict[str, str]:
+    """song_stats title -> submission_id for rows that carry no submission_id.
+
+    ``song_stats.submission_id`` is NULL on ~97% of rows, so releases are tied
+    to stats by title (see ``matching``). A title that already has explicit
+    ids on some rows keeps that id; the matcher only sees the rest and never
+    claims a release that is already explicitly attributed.
+    """
+    explicit: dict[str, set[str]] = defaultdict(set)
+    loose: set[str] = set()
+    for r in rows:
+        title = r.get("song_title") or ""
+        if r.get("submission_id"):
+            explicit[title].add(str(r["submission_id"]))
+        elif title:
+            loose.add(title)
+
+    bindings: dict[str, str] = {}
+    claimed: set[str] = set()
+    for title, ids in explicit.items():
+        if len(ids) == 1:
+            sid = next(iter(ids))
+            bindings[title] = sid
+        claimed |= ids
+
+    pending = [t for t in loose if t not in bindings]
+    pool = [s for s in releases if str(s.get("id")) not in claimed]
+    matched, _ = match_titles(pending, pool)
+    bindings.update(matched)
+    return bindings
+
+
+def _row_release(r: dict[str, Any], bindings: dict[str, str]) -> Optional[str]:
+    sid = r.get("submission_id")
+    if sid:
+        return str(sid)
+    return bindings.get(r.get("song_title") or "")
+
+
+def _aggregate(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Platform-group + monthly rollup and totals for a set of song_stats rows."""
     by_group: dict[str, dict] = {}
     by_month: dict[tuple, dict] = {}
-    song_title: Optional[str] = None
+    by_title: dict[str, int] = defaultdict(int)
+    total_streams = 0
+    total_revenue = Decimal("0")
     for r in rows:
-        song_title = song_title or r.get("song_title")
         streams = int(r.get("streams") or 0)
         revenue = _dec(r.get("revenue"))
+        total_streams += streams
+        total_revenue += revenue
+        by_title[r.get("song_title") or ""] += streams
 
         g = r.get("platform_group") or "Other"
         grp = by_group.setdefault(g, {"platform_group": g, "streams": 0, "revenue": Decimal("0")})
@@ -353,8 +405,104 @@ def get_song_detail(email: str, submission_id: str) -> dict[str, Any]:
         ({"month": m["month"], "year": m["year"], "streams": m["streams"],
           "revenue": _money(m["revenue"])} for m in by_month.values()),
         key=lambda x: (x["year"] or 0, _MONTH_ORDER.get(x["month"], 0)))
+    titles = [t for t, _ in sorted(by_title.items(), key=lambda kv: kv[1], reverse=True) if t]
+    return {
+        "platforms": platforms, "monthly": monthly,
+        "total_streams": total_streams, "total_revenue": _money(total_revenue),
+        "matched_titles": titles,
+    }
 
-    return {"song_title": song_title, "platforms": platforms, "monthly": monthly}
+
+def _release_title(release: Optional[dict[str, Any]]) -> Optional[str]:
+    data = (release or {}).get("data") or {}
+    return data.get("song_title") or data.get("album_name") or None
+
+
+def get_release_rollups(email: str) -> dict[str, Any]:
+    """Per-release streams/revenue in ONE pass, for the Releases table.
+
+    Stats whose title can't be tied to a release are reported separately as
+    ``unmatched_*`` so matched + unmatched always equals the artist's total.
+    """
+    try:
+        rows = _fetch_song_stats(email)
+    except Exception:
+        rows = []
+    bindings = _title_bindings(rows, _fetch_releases(email))
+
+    per: dict[str, dict] = {}
+    un_streams = 0
+    un_revenue = Decimal("0")
+    for r in rows:
+        streams = int(r.get("streams") or 0)
+        revenue = _dec(r.get("revenue"))
+        sid = _row_release(r, bindings)
+        if sid is None:
+            un_streams += streams
+            un_revenue += revenue
+            continue
+        acc = per.setdefault(sid, {"submission_id": sid, "streams": 0, "revenue": Decimal("0")})
+        acc["streams"] += streams
+        acc["revenue"] += revenue
+
+    return {
+        "releases": [
+            {"submission_id": a["submission_id"], "streams": a["streams"],
+             "revenue": _money(a["revenue"])} for a in per.values()
+        ],
+        "unmatched_streams": un_streams,
+        "unmatched_revenue": _money(un_revenue),
+    }
+
+
+def get_song_detail(email: str, submission_id: str) -> dict[str, Any]:
+    """Platform breakdown + monthly trend for one release.
+
+    Rows are tied to the release by explicit ``submission_id`` or, failing
+    that, by title (see ``_title_bindings``). ``reason`` tells the UI why a
+    page is empty: ``not_live`` (release not approved yet) vs ``no_match``
+    (live, but no stats attributed to it).
+    """
+    try:
+        rows = _fetch_song_stats(email)
+    except Exception:
+        rows = []
+    releases = _fetch_releases(email)
+    bindings = _title_bindings(rows, releases)
+    sid = str(submission_id)
+    mine = [r for r in rows if _row_release(r, bindings) == sid]
+    release = next((s for s in releases if str(s.get("id")) == sid), None)
+
+    agg = _aggregate(mine)
+    if mine:
+        reason = "ok"
+    elif release is not None and release.get("status") != "approved":
+        reason = "not_live"
+    else:
+        reason = "no_match"
+    return {
+        "song_title": (agg["matched_titles"][0] if agg["matched_titles"] else _release_title(release)),
+        "reason": reason,
+        **agg,
+    }
+
+
+def get_track_detail(email: str, song_title: str) -> dict[str, Any]:
+    """Same shape as ``get_song_detail`` but keyed on the exact stats title.
+
+    For Your Tracks rows that have no (or no resolvable) submission.
+    """
+    try:
+        rows = _fetch_song_stats(email)
+    except Exception:
+        rows = []
+    mine = [r for r in rows if (r.get("song_title") or "") == song_title]
+    agg = _aggregate(mine)
+    return {
+        "song_title": song_title,
+        "reason": "ok" if mine else "no_match",
+        **agg,
+    }
 
 
 def list_my_withdrawals(email: str) -> list[dict[str, Any]]:
