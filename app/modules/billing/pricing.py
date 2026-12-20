@@ -155,6 +155,44 @@ def validate_list_prices(prices: dict[str, Any]) -> dict[str, int]:
     return cleaned
 
 
+FEAT_MARKS = ("green", "orange", "faded", "cross")
+_MAX_FEATS = 40
+_MAX_FEAT_TEXT = 120
+
+
+def validate_feats(items: Any) -> list[dict[str, str]]:
+    """Check an edited feature-point list for one plan; returns the cleaned list.
+
+    Each point is ``{"ck": <mark>, "text": <label>}``. An empty list is allowed: it
+    clears the override so the plan goes back to its shipped list.
+    """
+    if items is None:
+        return []
+    if not isinstance(items, list):
+        raise ValueError("Feature points must be a list.")
+    if len(items) > _MAX_FEATS:
+        raise ValueError(f"At most {_MAX_FEATS} feature points per plan.")
+    cleaned: list[dict[str, str]] = []
+    for i, raw in enumerate(items, start=1):
+        if not isinstance(raw, dict):
+            raise ValueError(f"Point {i} is malformed.")
+        mark = str(raw.get("ck", "")).strip()
+        text = str(raw.get("text", "")).strip()
+        if mark not in FEAT_MARKS:
+            raise ValueError(f"Point {i}: mark must be one of {', '.join(FEAT_MARKS)}.")
+        if not text:
+            raise ValueError(f"Point {i} is empty. Fill it in or delete it.")
+        if len(text) > _MAX_FEAT_TEXT:
+            raise ValueError(f"Point {i} is too long (max {_MAX_FEAT_TEXT} characters).")
+        cleaned.append({"ck": mark, "text": text})
+    return cleaned
+
+
+def _is_missing_column(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return "pgrst204" in msg or ("column" in msg and ("does not exist" in msg or "could not find" in msg))
+
+
 def effective_price(list_price: int, offer_prices: Optional[dict], plan_key: str) -> int:
     """Price charged for one plan under ``offer_prices`` (list price if none/invalid)."""
     if not offer_prices or list_price <= 0:
@@ -182,6 +220,18 @@ def invalidate() -> None:
     _cache.update(at=0.0, ttl=0.0)
 
 
+def _select_plan_rows(svc: Any, columns: str) -> list[dict]:
+    """plan_pricing rows. If ``feats`` is requested but migration 0021 has not been
+    run, retry without it so prices keep working (feature lists just stay shipped)."""
+    try:
+        return svc.table("plan_pricing").select(columns).execute().data or []
+    except Exception as exc:  # noqa: BLE001
+        if "feats" not in columns or not _is_missing_column(exc):
+            raise
+        plain = ",".join(c for c in columns.split(",") if c != "feats")
+        return svc.table("plan_pricing").select(plain).execute().data or []
+
+
 def _rows() -> tuple[list[dict], list[dict]]:
     """``(plan_pricing rows, pricing_offers rows)``, cached; never raises."""
     now = time.monotonic()
@@ -189,7 +239,7 @@ def _rows() -> tuple[list[dict], list[dict]]:
         return _cache["plans"], _cache["offers"]
     try:
         svc = get_service_client()
-        plans = svc.table("plan_pricing").select("plan,price_inr").execute().data or []
+        plans = _select_plan_rows(svc, "plan,price_inr,feats")
         offers = svc.table("pricing_offers").select("*").execute().data or []
         _cache.update(at=now, ttl=_TTL, plans=plans, offers=offers)
     except Exception as exc:  # missing table, network, anything — keep serving
@@ -199,6 +249,16 @@ def _rows() -> tuple[list[dict], list[dict]]:
             _cache.update(plans=[], offers=[])
         _cache.update(at=now, ttl=_RETRY_AFTER)
     return _cache["plans"], _cache["offers"]
+
+
+def feats_for(plan: Plan) -> Optional[list[dict]]:
+    """The admin-saved feature points for ``plan``, or None to use the shipped list."""
+    plans, _ = _rows()
+    for row in plans:
+        if row.get("plan") == plan.value:
+            feats = row.get("feats")
+            return feats if isinstance(feats, list) and feats else None
+    return None
 
 
 def current_offer(now: Optional[datetime] = None) -> Optional[dict]:
@@ -255,13 +315,14 @@ def _event_status(row: dict, now: datetime) -> str:
 def admin_snapshot() -> dict:
     """Everything the admin screen needs, read fresh (bypasses the cache)."""
     svc = get_service_client()
-    plan_rows = svc.table("plan_pricing").select("plan,price_inr,updated_at").execute().data or []
+    plan_rows = _select_plan_rows(svc, "plan,price_inr,updated_at,feats")
     offers = svc.table("pricing_offers").select("*").order("starts_at", desc=True).execute().data or []
     list_prices = merge_list_prices(plan_rows)
     now = datetime.now(timezone.utc)
     active = pick_active_offer(offers, now)
     active_prices = (active or {}).get("prices")
     updated = {r["plan"]: r.get("updated_at") for r in plan_rows}
+    feats = {r["plan"]: r.get("feats") for r in plan_rows}
 
     plans = []
     for p in sorted(Plan, key=lambda x: list(PLAN_SPECS).index(x)):
@@ -274,6 +335,7 @@ def admin_snapshot() -> dict:
             "offer_price_inr": price,
             "offer_pct": pct_off(lp, price),
             "updated_at": updated.get(p.value),
+            "feats": feats.get(p.value),
         })
     events = [{**row, "status": _event_status(row, now)} for row in offers]
     return {"plans": plans, "offers": events, "active_offer_id": (active or {}).get("id")}
@@ -283,6 +345,25 @@ def set_list_prices(prices: dict[str, int]) -> None:
     now = datetime.now(timezone.utc).isoformat()
     rows = [{"plan": k, "price_inr": v, "updated_at": now} for k, v in prices.items()]
     get_service_client().table("plan_pricing").upsert(rows, on_conflict="plan").execute()
+    invalidate()
+
+
+def set_feats(plan: str, items: list[dict[str, str]]) -> None:
+    """Save (or, with an empty list, clear) one plan's feature points.
+
+    An existing row only has ``feats`` updated (its price is untouched). A plan with no
+    stored row is inserted at the shipped list price, so a feats-only save can never
+    create a plan priced at zero.
+    """
+    now = datetime.now(timezone.utc).isoformat()
+    svc = get_service_client()
+    row = {"plan": plan, "feats": items or None, "updated_at": now}
+    existing = svc.table("plan_pricing").select("plan").eq("plan", plan).limit(1).execute().data
+    if existing:
+        svc.table("plan_pricing").update({"feats": row["feats"], "updated_at": now}).eq("plan", plan).execute()
+    else:
+        row["price_inr"] = default_list_prices()[plan]
+        svc.table("plan_pricing").insert(row).execute()
     invalidate()
 
 

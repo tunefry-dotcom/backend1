@@ -35,6 +35,7 @@ from app.modules.billing.plans import (
     min_plan_for,
 )
 from app.modules.billing.pricing import (
+    feats_for,
     list_price_inr,
     offer_ends_at,
     offer_label,
@@ -77,6 +78,7 @@ def _plan_summary(plan: Plan) -> PlanSummary:
         max_artists=spec.max_artists,
         rank=PLAN_RANK[plan],
         features={f.value: (f in spec.features) for f in Feature},
+        feats=feats_for(plan),
     )
 
 

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 
-from pydantic import BaseModel, computed_field
+from pydantic import BaseModel, computed_field, field_validator
 
 _YT_ID_RE = re.compile(
     r'(?:youtu\.be/|youtube\.com/(?:watch\?.*?v=|shorts/|embed/))([A-Za-z0-9_-]{11})'
@@ -39,6 +39,25 @@ class YTTestimonial(BaseModel):
         return f"https://img.youtube.com/vi/{vid}/mqdefault.jpg" if vid else ""
 
 
+class HeroCard(BaseModel):
+    """The "Sample - Now Playing" card in the public home hero. Free text on purpose
+    (e.g. total_streams "230K"); the defaults are what the site showed before this
+    was editable."""
+
+    song_title: str = "Midnight Frequencies"
+    artist_name: str = "Krantiveer"
+    platform_label: str = "Spotify"
+    total_streams: str = "230K"
+    revenue: str = "\u20b918,300"
+
+
+class SiteNumbers(BaseModel):
+    """Headline counts quoted across the public site, login and signup."""
+
+    platforms: str = "100+"
+    artists: str = "3K+"
+
+
 class HomeContent(BaseModel):
     artists: list[ArtistCard] = []
     yt_testimonials: list[YTTestimonial] = []
@@ -46,3 +65,13 @@ class HomeContent(BaseModel):
     latest_release_link: str | None = None
     popular_artist_links: list[str] = []
     top_hits_links: list[str] = []
+    hero_card: HeroCard = HeroCard()
+    site_numbers: SiteNumbers = SiteNumbers()
+
+    @field_validator("hero_card", "site_numbers", mode="before")
+    @classmethod
+    def _null_or_empty_means_defaults(cls, v, info):
+        # Un-migrated / freshly migrated rows hold NULL or {}: serve the defaults.
+        if not v:
+            return HeroCard() if info.field_name == "hero_card" else SiteNumbers()
+        return v

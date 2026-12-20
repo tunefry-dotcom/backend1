@@ -24,6 +24,9 @@ class PlanSummary(BaseModel):
     max_artists: Optional[int]  # None => unlimited
     rank: int
     features: dict[str, bool]
+    # Admin-edited marketing bullets [{"ck": mark, "text": label}]; None => the
+    # frontend shows its shipped list.
+    feats: Optional[list[dict[str, str]]] = None
 
 
 class MyPlanResponse(BaseModel):

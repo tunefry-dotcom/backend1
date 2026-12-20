@@ -124,5 +124,69 @@ class CacheAndFallbackTests(unittest.TestCase):
             self.assertEqual(pricing.list_price_inr(Plan.LABEL), 7000)
 
 
+class ValidateFeatsTests(unittest.TestCase):
+    def test_cleans_and_trims(self):
+        out = pricing.validate_feats([{"ck": "green", "text": "  100+ DSPs "}, {"ck": "cross", "text": "Content ID"}])
+        self.assertEqual(out, [{"ck": "green", "text": "100+ DSPs"}, {"ck": "cross", "text": "Content ID"}])
+
+    def test_empty_or_none_clears(self):
+        self.assertEqual(pricing.validate_feats([]), [])
+        self.assertEqual(pricing.validate_feats(None), [])
+
+    def test_rejects_bad_mark_blank_text_long_text_and_too_many(self):
+        for bad in (
+            [{"ck": "purple", "text": "x"}],
+            [{"ck": "green", "text": "   "}],
+            [{"ck": "green", "text": "x" * 121}],
+            [{"ck": "green", "text": "x"}] * 41,
+            ["not a dict"],
+        ):
+            with self.assertRaises(ValueError):
+                pricing.validate_feats(bad)
+        with self.assertRaises(ValueError):
+            pricing.validate_feats("nope")
+
+
+class FeatsReadTests(unittest.TestCase):
+    def setUp(self):
+        pricing.invalidate()
+        pricing._cache.update(plans=None, offers=None)
+        self.addCleanup(lambda: (pricing.invalidate(), pricing._cache.update(plans=None, offers=None)))
+
+    def test_saved_feats_are_returned_and_empty_means_shipped(self):
+        saved = [{"ck": "green", "text": "Hello"}]
+        client = FakeClient({
+            "plan_pricing": FakeQuery([
+                {"plan": "label", "price_inr": 6999, "feats": saved},
+                {"plan": "starter", "price_inr": 999, "feats": None},
+            ]),
+            "pricing_offers": FakeQuery([]),
+        })
+        with mock.patch.object(pricing, "get_service_client", return_value=client):
+            self.assertEqual(pricing.feats_for(Plan.LABEL), saved)
+            self.assertIsNone(pricing.feats_for(Plan.STARTER))
+            self.assertIsNone(pricing.feats_for(Plan.FREE))
+
+    def test_missing_feats_column_keeps_prices_working(self):
+        """Migration 0021 not run: selecting `feats` fails, prices must still be read."""
+        class NoFeatsQuery(FakeQuery):
+            def select(self, columns="*", *a, **k):
+                self._cols = columns
+                return super().select(columns, *a, **k)
+
+            def execute(self):
+                if "feats" in getattr(self, "_cols", ""):
+                    raise RuntimeError("column plan_pricing.feats does not exist")
+                return super().execute()
+
+        client = FakeClient({
+            "plan_pricing": NoFeatsQuery([{"plan": "label", "price_inr": 7000}]),
+            "pricing_offers": FakeQuery([]),
+        })
+        with mock.patch.object(pricing, "get_service_client", return_value=client):
+            self.assertEqual(pricing.list_price_inr(Plan.LABEL), 7000)
+            self.assertIsNone(pricing.feats_for(Plan.LABEL))
+
+
 if __name__ == "__main__":
     unittest.main()

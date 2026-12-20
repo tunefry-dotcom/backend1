@@ -2059,6 +2059,31 @@ async def update_plan_prices(body: PlanPricesBody) -> dict:
         raise _pricing_db_error(exc) from exc
 
 
+class PlanFeatsBody(BaseModel):
+    feats: list[dict]  # [{"ck": "green|orange|faded|cross", "text": "..."}]; [] = back to shipped list
+
+
+@router.put("/pricing/plans/{plan}/feats", dependencies=[Depends(_require_admin)])
+async def update_plan_feats(plan: str, body: PlanFeatsBody) -> dict:
+    """Replace one plan's marketing feature points (Pricing / Your Plan cards)."""
+    if plan not in pricing_svc.default_list_prices():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Unknown plan: {plan}")
+    try:
+        cleaned = pricing_svc.validate_feats(body.feats)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+    try:
+        await run_in_threadpool(pricing_svc.set_feats, plan, cleaned)
+        return await run_in_threadpool(pricing_svc.admin_snapshot)
+    except Exception as exc:
+        if pricing_svc._is_missing_column(exc):
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Could not save. Has migration 0021_home_hero_and_site_numbers.sql been run?",
+            ) from exc
+        raise _pricing_db_error(exc) from exc
+
+
 @router.post("/pricing/offers", dependencies=[Depends(_require_admin)])
 async def create_pricing_offer(body: OfferBody) -> dict:
     try:

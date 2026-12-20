@@ -7,6 +7,8 @@ from app.modules.home.schemas import HomeContent
 
 _TABLE = "home_content"
 _ROW_ID = 1
+# Added by migration 0021; dropped from a write if the columns do not exist yet.
+_NEW_COLUMNS = {"hero_card", "site_numbers"}
 
 
 def get_home_content() -> HomeContent:
@@ -42,7 +44,15 @@ def upsert_home_content(data: HomeContent) -> HomeContent:
         **data.model_dump(exclude={"yt_testimonials": {"__all__": {"thumbnail_url"}}}),
         "updated_at": datetime.now(timezone.utc).isoformat(),
     }
-    resp = svc.table(_TABLE).upsert(payload, on_conflict="id").execute()
+    try:
+        resp = svc.table(_TABLE).upsert(payload, on_conflict="id").execute()
+    except Exception as exc:  # noqa: BLE001
+        # Migration 0021 not run yet: save everything else, skip only the new columns.
+        msg = str(exc).lower()
+        if not ("pgrst204" in msg or ("column" in msg and ("does not exist" in msg or "could not find" in msg))):
+            raise
+        legacy = {k: v for k, v in payload.items() if k not in _NEW_COLUMNS}
+        resp = svc.table(_TABLE).upsert(legacy, on_conflict="id").execute()
     if resp.data:
         return HomeContent(**resp.data[0])
     return data
