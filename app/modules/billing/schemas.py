@@ -43,6 +43,10 @@ class MyPlanResponse(BaseModel):
     expires_at: Optional[str] = None
     days_remaining: Optional[int] = None
     plan_confirmed: bool = False
+    # Release quota (Single Song = 1). releases_remaining is null when uncapped.
+    releases_used: int = 0
+    releases_remaining: Optional[int] = None
+    release_locked: bool = False
 
 
 class ChangePlanRequest(BaseModel):

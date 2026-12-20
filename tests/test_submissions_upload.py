@@ -24,6 +24,7 @@ from app.core.r2_client import resolve_ext
 from app.main import app
 from app.modules.auth.dependencies import CurrentUser, get_current_user
 from app.modules.billing.plans import Plan
+from app.modules.submissions import limits as sub_limits
 from app.modules.submissions import router as sub_router
 
 JPEG = b"\xff\xd8\xff\xe0" + b"0" * 2048
@@ -40,6 +41,9 @@ def _song_fields(**extra) -> dict:
 
 
 class _Base(unittest.TestCase):
+    plan = Plan.SINGLE_ARTIST
+    sub_row = {"plan": "single-artist", "status": "active", "started_at": "2026-01-01T00:00:00+00:00"}
+
     def setUp(self):
         self.uploads: list[tuple[str, str, bytes]] = []
         self.saved: list[tuple[str, dict]] = []
@@ -56,13 +60,17 @@ class _Base(unittest.TestCase):
             patch.object(sub_router, "upload_fileobj", side_effect=fake_upload),
             patch.object(sub_router, "_save", side_effect=fake_save),
             patch.object(Settings, "r2_enabled", new_callable=PropertyMock, return_value=True),
+            # Hermetic: the release-quota guard reads the subscription; never hit a real DB.
+            patch.object(sub_limits, "load_subscription_strict", return_value=self.sub_row),
+            patch.object(sub_router, "get_subscription", return_value=self.sub_row),
+            patch.object(sub_router, "mark_consumed"),
         ]
         self.upload_mock = self._patches[0].start()
         for p in self._patches[1:]:
             p.start()
         app.dependency_overrides[get_current_user] = lambda: CurrentUser(
             id="u-premal", email="Artist@Example.com", role="authenticated",
-            artist_name="Alakh Niranjan", plan=Plan.SINGLE_ARTIST,
+            artist_name="Alakh Niranjan", plan=self.plan,
         )
         self.client = TestClient(app)
 
@@ -210,6 +218,50 @@ class ResolveExtTests(unittest.TestCase):
         for name, ct, kind, want in cases:
             with self.subTest(name=name, ct=ct, kind=kind):
                 self.assertEqual(resolve_ext(name, ct, kind), want)
+
+
+class SingleSongQuotaEndpointTests(_Base):
+    """One Single Song payment buys exactly one release, enforced on the server."""
+
+    plan = Plan.SINGLE_SONG
+    sub_row = {"plan": "single-song", "status": "active", "started_at": "2026-01-01T00:00:00+00:00"}
+
+    def test_first_release_is_accepted_and_consumes_the_plan(self):
+        with patch.object(sub_limits, "releases_used_since", return_value=0):
+            resp = self.post_song(("c.jpg", JPEG, "image/jpeg"), ("a.wav", WAV, "audio/wav"))
+        self.assertEqual(resp.status_code, 201, resp.text)
+        sub_router.mark_consumed.assert_called_once_with("u-premal")
+
+    def test_second_release_is_403_before_anything_is_uploaded(self):
+        with patch.object(sub_limits, "releases_used_since", return_value=1):
+            resp = self.post_song(("c.jpg", JPEG, "image/jpeg"), ("a.wav", WAV, "audio/wav"))
+        self.assertEqual(resp.status_code, 403)
+        self.assertEqual(resp.json()["detail"]["error"], "release_quota_exceeded")
+        self.upload_mock.assert_not_called()   # no 50 MB WAV pushed to R2 for a blocked user
+        self.assertEqual(self.saved, [])
+        sub_router.mark_consumed.assert_not_called()
+
+    def test_album_endpoint_is_gated_too(self):
+        with patch.object(sub_limits, "releases_used_since", return_value=1):
+            resp = self.client.post("/submissions/album", data={"album_name": "X", "submission_type": "new_album"})
+        self.assertEqual(resp.status_code, 403)
+
+    def test_subscription_read_failure_blocks_instead_of_waving_through(self):
+        with patch.object(sub_limits, "load_subscription_strict", side_effect=RuntimeError("db down")):
+            resp = self.post_song(("c.jpg", JPEG, "image/jpeg"), ("a.wav", WAV, "audio/wav"))
+        self.assertEqual(resp.status_code, 503)
+        self.assertEqual(self.saved, [])
+
+    def test_unlimited_plan_is_never_blocked_or_consumed(self):
+        from app.modules.billing.plans import Plan as P
+
+        with patch.object(sub_limits, "load_subscription_strict",
+                          return_value={"plan": "starter", "status": "active", "started_at": "2026-01-01T00:00:00+00:00"}), \
+             patch.object(sub_router, "get_subscription",
+                          return_value={"plan": "starter", "status": "active"}):
+            resp = self.post_song(("c.jpg", JPEG, "image/jpeg"), ("a.wav", WAV, "audio/wav"))
+        self.assertEqual(resp.status_code, 201, resp.text)
+        sub_router.mark_consumed.assert_not_called()
 
 
 if __name__ == "__main__":

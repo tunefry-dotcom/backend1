@@ -37,6 +37,12 @@ class FakeQuery:
     def contains(self, *a, **k):
         return self
 
+    def gte(self, *a, **k):
+        return self
+
+    def lte(self, *a, **k):
+        return self
+
     def limit(self, *a, **k):
         return self
 

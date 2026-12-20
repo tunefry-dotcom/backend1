@@ -20,12 +20,14 @@ only handles *changes* (upgrades) and detailed reads.
 
 from __future__ import annotations
 
+import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 from app.core.supabase_client import get_service_client
 from app.modules.billing.plans import DEFAULT_PLAN, Plan, coerce_plan
 
+_log = logging.getLogger(__name__)
 _TABLE = "subscriptions"
 _PLAN_TERM_DAYS = 365  # paid plans are annual
 
@@ -144,3 +146,40 @@ def assign_plan(
         res = service.table(_TABLE).upsert(record_fb, on_conflict="user_id").execute()
     rows = res.data or []
     return rows[0] if rows else record
+
+
+def mark_consumed(user_id: str) -> None:
+    """Flip a used-up single-song plan to ``expired``.
+
+    The release quota itself is enforced by counting submissions
+    (``submissions.limits``); this only makes the state visible everywhere that
+    reads ``status`` — the access-token hook, ``/billing/me`` and the admin list.
+    Best-effort: the submission is already saved, so a failure is logged, not raised.
+    """
+    try:
+        (
+            get_service_client()
+            .table(_TABLE)
+            .update({"status": "expired"})
+            .eq("user_id", user_id)
+            .execute()
+        )
+    except Exception as exc:
+        _log.error("Could not mark subscription consumed for %s: %s", user_id, exc)
+
+
+def expire_due_subscriptions() -> int:
+    """Set ``status='expired'`` on every active row whose ``expires_at`` has passed.
+
+    Idempotent. Free rows have ``expires_at IS NULL`` and are never touched.
+    Returns how many rows were flipped.
+    """
+    res = (
+        get_service_client()
+        .table(_TABLE)
+        .update({"status": "expired"})
+        .eq("status", "active")
+        .lte("expires_at", _now().isoformat())
+        .execute()
+    )
+    return len(res.data or [])

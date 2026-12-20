@@ -51,6 +51,12 @@ class ResolveReferrerTests(unittest.TestCase):
 
 
 class CreditReferralTests(unittest.TestCase):
+    def setUp(self):
+        # Hermetic: the commission % normally comes from the DB (referrals.settings).
+        p = patch.object(referrals_service.referral_settings, "commission_rate", return_value=Decimal("0.10"))
+        p.start()
+        self.addCleanup(p.stop)
+
     def _client_with_referral(self, referrer_id: str, referrer_email: str) -> FakeClient:
         client = FakeClient({
             "referrals": FakeQuery(data=[{"referrer_user_id": referrer_id}]),

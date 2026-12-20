@@ -73,6 +73,19 @@ would return" rule that already applies to every other filter method.
 python -m unittest discover -s tests -v
 ```
 
+### Release quota, referral %, email change (Dec 2026)
+
+- `submissions/limits.py` enforces the Single Song cap server-side (count of release
+  submissions since `subscriptions.started_at`; reads the subscription *strictly* so a DB
+  error is a 503, never a free pass). `tests/test_release_quota.py`.
+- `referrals/settings.py` holds the admin-editable commission % (migration
+  `0020_referral_settings.sql`, falls back to 10%). Tests that call `credit_referral` patch
+  `referral_settings.commission_rate` so they stay offline.
+- `admin/email_migration.py` renames a user's email across every email-keyed table with
+  rollback; add any new email-keyed table to `SIMPLE_TABLES`/`KEYED_TABLES` there.
+- `.env` points at the real Supabase project: a test that reaches an unpatched
+  `get_service_client()` reads production. Patch the data source, don't rely on errors.
+
 Currently covers the Refer & Earn feature end-to-end at the logic level:
 referral-code generation/resolution, `credit_referral`'s 10% commission math
 and its no-op paths (no referral, free plan, missing referrer email, DB

@@ -26,6 +26,9 @@ from app.core.r2_client import (
 )
 from app.core.supabase_client import get_service_client
 from app.modules.auth.dependencies import CurrentUser, get_current_user
+from app.modules.billing.plans import Plan
+from app.modules.billing.service import get_subscription, mark_consumed
+from app.modules.submissions.limits import assert_release_quota
 
 _log = logging.getLogger(__name__)
 
@@ -206,16 +209,33 @@ def _save(user: CurrentUser, submission_type: str, data: dict) -> None:
         ) from exc
 
 
+async def _guard_quota(user: CurrentUser) -> None:
+    """Block a used-up plan BEFORE the multipart body is parsed/uploaded to R2."""
+    await run_in_threadpool(assert_release_quota, user)
+
+
+async def _consume_if_single(user: CurrentUser) -> None:
+    """Single Song buys exactly one release: mark it used right after the save.
+
+    Looks at the live subscription (not the possibly-stale JWT plan).
+    """
+    row = await run_in_threadpool(get_subscription, user.id)
+    if row and row.get("plan") == Plan.SINGLE_SONG.value:
+        await run_in_threadpool(mark_consumed, user.id)
+
+
 @router.post("/song", status_code=status.HTTP_201_CREATED)
 async def submit_song(
     request: Request,
     current_user: Annotated[CurrentUser, Depends(get_current_user)],
 ) -> dict:
+    await _guard_quota(current_user)
     data = await _parse_form(request, user=current_user)
     sub_type = data.pop("submission_type", "new_song")
     if sub_type not in ("new_song", "transfer_song"):
         sub_type = "new_song"
     _save(current_user, sub_type, data)
+    await _consume_if_single(current_user)
     return {"ok": True}
 
 
@@ -224,11 +244,13 @@ async def submit_album(
     request: Request,
     current_user: Annotated[CurrentUser, Depends(get_current_user)],
 ) -> dict:
+    await _guard_quota(current_user)
     data = await _parse_form(request, user=current_user)
     sub_type = data.pop("submission_type", "new_album")
     if sub_type not in ("new_album", "transfer_album"):
         sub_type = "new_album"
     _save(current_user, sub_type, data)
+    await _consume_if_single(current_user)
     return {"ok": True}
 
 

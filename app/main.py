@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
 from contextlib import asynccontextmanager
 from typing import AsyncIterator
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse
+from starlette.concurrency import run_in_threadpool
 
 from app.core.config import settings
 from app.modules.admin.router import router as admin_router
 from app.modules.auth.router import router as auth_router
 from app.modules.billing.router import router as billing_router
+from app.modules.billing.service import expire_due_subscriptions
 from app.modules.blog.router import router as blog_router
 from app.modules.earnings.router import router as earnings_router
 from app.modules.home.router import router as home_router
@@ -24,12 +28,37 @@ from app.modules.reviews.admin import router as reviews_admin_router
 from app.modules.reviews.router import router as reviews_router
 from app.modules.submissions.router import router as submissions_router
 
+_log = logging.getLogger(__name__)
+
+_EXPIRY_SWEEP_SECONDS = 6 * 60 * 60
+
+
+async def _expiry_sweeper() -> None:
+    """Flip past-due subscriptions to status='expired' at startup, then every 6h.
+
+    Never raises: a Supabase hiccup must not take the API down, the next tick retries.
+    """
+    while True:
+        try:
+            flipped = await run_in_threadpool(expire_due_subscriptions)
+            if flipped:
+                _log.info("expiry sweep: %d subscription(s) marked expired", flipped)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            _log.warning("expiry sweep failed: %s", exc)
+        await asyncio.sleep(_EXPIRY_SWEEP_SECONDS)
+
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     # Expose frontend_url on app.state so Jinja2 templates can reference it.
     _app.state.frontend_url = settings.frontend_url
-    yield
+    sweeper = asyncio.create_task(_expiry_sweeper())
+    try:
+        yield
+    finally:
+        sweeper.cancel()
 
 
 def create_app() -> FastAPI:

@@ -22,13 +22,13 @@ from typing import Any, Optional
 from app.core.supabase_client import get_service_client
 from app.modules.billing.plans import Plan, get_spec
 from app.modules.earnings.service import recompute_balance
+from app.modules.referrals import settings as referral_settings
 
 _log = logging.getLogger(__name__)
 
 _PROFILES_TABLE = "profiles"
 _REFERRALS_TABLE = "referrals"
 _EARNINGS_TABLE = "referral_earnings"
-_COMMISSION_PCT = Decimal("0.10")
 
 
 def generate_referral_code(user_id: str) -> str:
@@ -122,7 +122,7 @@ def credit_referral(
     payment_ref: Optional[str] = None,
     amount_paid_inr: Optional[int] = None,
 ) -> None:
-    """Credit 10% of what the buyer paid (``amount_paid_inr``) to the referrer.
+    """Credit the configured commission (default 10%) of what the buyer paid (``amount_paid_inr``) to the referrer.
 
     Falls back to ``plan``'s list price when no paid amount is supplied (admin grants).
 
@@ -137,7 +137,7 @@ def credit_referral(
             return
 
         base = amount_paid_inr if amount_paid_inr is not None else get_spec(plan).price_inr
-        amount = base * _COMMISSION_PCT
+        amount = Decimal(base) * referral_settings.commission_rate()
         if amount <= 0:
             return
 
@@ -248,4 +248,5 @@ def list_my_referrals(user_id: str) -> dict[str, Any]:
         "referred_count": referred_count,
         "referrals": referrals,
         "total_referral_earned": float(total_earned.quantize(Decimal("0.01"))),
+        "commission_pct": float(referral_settings.commission_pct()),
     }

@@ -23,9 +23,10 @@ from app.core.config import settings
 from app.core.email import send_email, submission_review_email_html
 from app.core.r2_client import delete_keys, object_exists, presign_get, upload_bytes
 from app.core.supabase_client import get_service_client
+from app.modules.admin import email_migration
 from app.modules.billing import pricing as pricing_svc
 from app.modules.billing.plans import Plan, get_spec
-from app.modules.billing.service import assign_plan
+from app.modules.billing.service import assign_plan, effective_plan
 from app.modules.blog import ai as blog_ai
 from app.modules.blog import service as blog_service
 from app.modules.blog.schemas import (
@@ -45,6 +46,7 @@ from app.modules.home import service as home_service
 from app.modules.home.schemas import HomeContent
 from app.modules.earnings.service import add_to_total_withdrawn, get_balance, recompute_balance
 from app.modules.profile import service as profile_service
+from app.modules.referrals import settings as referral_settings
 from app.modules.referrals.service import credit_referral
 from migration.platform_map import normalize_platform
 
@@ -164,7 +166,14 @@ async def list_users(q: str = Query(default="")) -> dict:
         artist_name: str = user_meta.get("artist_name", "") or ""
         phone: str = user_meta.get("phone", "") or ""
         sub = sub_map.get(uid, {})
-        plan: str = sub.get("plan") or app_meta.get("plan", "free") or "free"
+        purchased_plan: str = sub.get("plan") or app_meta.get("plan", "free") or "free"
+        # What the user can actually use right now: an expired/cancelled/past-due
+        # row resolves to Free (same rule as the JWT hook), so the admin badge never
+        # shows a paid tag for a plan that has lapsed — even before the reaper runs.
+        plan: str = effective_plan(sub).value if sub else purchased_plan
+        stored_status: str = sub.get("status", "active")
+        lapsed = bool(sub) and purchased_plan != "free" and plan == "free"
+        status_now: str = "expired" if lapsed and stored_status == "active" else stored_status
         prof = profile_map.get(uid, {})
         # Profiles table is authoritative; fall back to user_meta for legacy users
         # whose profiles row predates admin edits writing these fields there.
@@ -181,7 +190,12 @@ async def list_users(q: str = Query(default="")) -> dict:
                 "phone": phone,
                 "plan": plan,
                 "plan_name": _PLAN_NAMES.get(plan, plan.replace("_", " ").title()),
-                "status": sub.get("status", "active"),
+                # What they bought, when it differs from what is active (lapsed plan).
+                "purchased_plan": purchased_plan if lapsed else None,
+                "purchased_plan_name": (
+                    _PLAN_NAMES.get(purchased_plan, purchased_plan.replace("_", " ").title()) if lapsed else None
+                ),
+                "status": status_now,
                 "expires_at": sub.get("expires_at"),
                 "created_at": _fmt(getattr(u, "created_at", None)),
                 "last_sign_in_at": _fmt(getattr(u, "last_sign_in_at", None)),
@@ -905,14 +919,30 @@ async def update_user(user_id: str, body: AdminUserUpdate) -> dict:
             # commission on a genuine change — an admin resaving unrelated profile
             # fields still sends the same `plan` value and must not double-credit.
             prev = (
-                svc.table("subscriptions").select("plan").eq("user_id", user_id).limit(1).execute()
+                svc.table("subscriptions")
+                .select("plan,status,expires_at")
+                .eq("user_id", user_id)
+                .limit(1)
+                .execute()
             )
             prev_rows = prev.data or []
-            prev_plan = prev_rows[0].get("plan") if prev_rows else None
+            prev_row = prev_rows[0] if prev_rows else None
+            prev_plan = prev_row.get("plan") if prev_row else None
 
-            assign_plan(user_id, plan_changed)
-            if prev_plan != plan_changed.value:
-                credit_referral(referred_user_id=user_id, plan=plan_changed, source="admin")
+            # Re-sending the plan the user already has LIVE must be a no-op. assign_plan()
+            # resets started_at and re-activates the row, so doing it on every profile save
+            # would silently renew the plan for a year -- and, for Single Song, reset the
+            # release-quota window and hand out a second release. A lapsed/consumed row is
+            # not live, so choosing the plan again is still a deliberate renewal.
+            already_live = (
+                prev_row is not None
+                and prev_plan == plan_changed.value
+                and effective_plan(prev_row) is plan_changed
+            )
+            if not already_live:
+                assign_plan(user_id, plan_changed)
+                if prev_plan != plan_changed.value:
+                    credit_referral(referred_user_id=user_id, plan=plan_changed, source="admin")
 
         # 2. Apply explicit expires_at override — runs AFTER assign_plan so it wins
         #    when both fields arrive in the same request (assign_plan always sets
@@ -987,6 +1017,103 @@ async def delete_user_endpoint(user_id: str) -> dict:
             detail=f"Could not delete user: {exc}",
         ) from exc
     return {"deleted": True, "user_id": user_id}
+
+
+_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+class AdminChangeEmail(BaseModel):
+    new_email: str
+
+
+def _current_auth_email(svc: Any, user_id: str) -> str:
+    try:
+        res = svc.auth.admin.get_user_by_id(user_id)
+        email = (res.user.email or "") if res and res.user else ""
+    except Exception as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found") from exc
+    if not email:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+    return email.lower()
+
+
+def _validated_new_email(raw: str, old: str) -> str:
+    new = email_migration.norm_email(raw)
+    if not _EMAIL_RE.match(new):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Enter a valid email address")
+    if new == old:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="That is already this user's email")
+    return new
+
+
+@router.get("/users/{user_id}/email-change-preview", dependencies=[Depends(_require_admin)])
+async def preview_email_change(user_id: str, new_email: str = Query(...)) -> dict:
+    """What an email change would move, so the admin can confirm before committing."""
+    svc = get_service_client()
+    old = await run_in_threadpool(_current_auth_email, svc, user_id)
+    new = _validated_new_email(new_email, old)
+    try:
+        affected = await run_in_threadpool(email_migration.preview, old, new)
+    except Exception as exc:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=f"Could not preview: {exc}") from exc
+    conflicts = affected.pop("_conflicts", 0)
+    return {"old_email": old, "new_email": new, "affected": affected, "conflicts": conflicts}
+
+
+@router.patch("/users/{user_id}/email", dependencies=[Depends(_require_admin)])
+async def change_user_email(user_id: str, body: AdminChangeEmail) -> dict:
+    """Change a user's login email AND move all of their email-keyed history with it.
+
+    Order: auth email first (fails fast, and rejects an address that is already
+    taken, before any data is touched), then the data. If the data move fails it is
+    rolled back and the auth email is reverted, so the user is never left half-moved.
+    """
+    svc = get_service_client()
+    old = await run_in_threadpool(_current_auth_email, svc, user_id)
+    new = _validated_new_email(body.new_email, old)
+
+    try:
+        await run_in_threadpool(
+            svc.auth.admin.update_user_by_id, user_id, {"email": new, "email_confirm": True}
+        )
+    except Exception as exc:
+        msg = str(exc)
+        if _is_duplicate_email(msg):
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Another account already uses this email") from exc
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=f"Could not update login email: {msg}") from exc
+
+    try:
+        moved = await run_in_threadpool(email_migration.rename_user_email, old, new)
+    except email_migration.RenameError as exc:
+        reverted = False
+        if exc.rolled_back:
+            try:
+                await run_in_threadpool(
+                    svc.auth.admin.update_user_by_id, user_id, {"email": old, "email_confirm": True}
+                )
+                reverted = True
+            except Exception as rexc:
+                _log.error("could not revert auth email %s -> %s for %s: %s", new, old, user_id, rexc)
+        _log.error(
+            "ADMIN EMAIL CHANGE FAILED %s -> %s (user %s): table=%s data_rolled_back=%s auth_reverted=%s",
+            old, new, user_id, exc.table, exc.rolled_back, reverted,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=(
+                f"{exc} \u2014 changes were rolled back."
+                if exc.rolled_back and reverted
+                else f"{exc} \u2014 PARTIAL STATE: check logs for {old} -> {new} before retrying."
+            ),
+        ) from exc
+
+    try:
+        await run_in_threadpool(recompute_balance, new)
+    except Exception as exc:
+        _log.warning("balance recompute after email change failed for %s: %s", new, exc)
+
+    _log.info("admin changed email %s -> %s (user %s): %s", old, new, user_id, moved)
+    return {"updated": True, "user_id": user_id, "old_email": old, "new_email": new, "moved": moved}
 
 
 @router.patch("/users/{user_id}/password", dependencies=[Depends(_require_admin)])
@@ -1844,6 +1971,35 @@ async def update_fx_rate(body: FxRateUpdate) -> dict:
         "usd_to_inr": float(Decimal(str(row.get("usd_to_inr") or rate))),
         "updated_at": row.get("updated_at") or now,
     }
+
+
+# ---------------------------------------------------------------------------
+# Refer & Earn - admin-editable commission percentage (future commissions only).
+# ---------------------------------------------------------------------------
+
+
+class ReferralSettingsBody(BaseModel):
+    commission_pct: float | str
+
+
+@router.get("/referral-settings", dependencies=[Depends(_require_admin)])
+async def get_referral_settings() -> dict:
+    return {"commission_pct": float(referral_settings.commission_pct())}
+
+
+@router.put("/referral-settings", dependencies=[Depends(_require_admin)])
+async def update_referral_settings(body: ReferralSettingsBody) -> dict:
+    try:
+        pct = referral_settings.set_commission_pct(body.commission_pct)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+    except Exception as exc:
+        _log.warning("referral settings write failed: %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Could not save. Has migration 0020_referral_settings.sql been run?",
+        ) from exc
+    return {"commission_pct": float(pct)}
 
 
 # ---------------------------------------------------------------------------
