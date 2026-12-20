@@ -205,7 +205,7 @@ def get_spec(plan: Plan) -> PlanSpec:
 # Single switch for the site-wide launch discount. Flip DIWALI_OFFER_ACTIVE to
 # False (or later make it env/date-driven) to restore list prices everywhere:
 # the Razorpay amount, /billing/plans, referral commission all derive from here.
-DIWALI_OFFER_ACTIVE = True
+DIWALI_OFFER_ACTIVE = False
 DIWALI_OFFER_PCT = 10
 DIWALI_OFFER_LABEL = "Diwali Offer"
 

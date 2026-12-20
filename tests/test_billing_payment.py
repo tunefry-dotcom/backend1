@@ -1,4 +1,7 @@
-"""Diwali offer: server-side price, Razorpay amount and verify-payment amount check."""
+"""Diwali offer machinery (switched OFF in production since 2026-12-20): server-side
+price, Razorpay amount and verify-payment amount check.
+
+The offer tests force the switch on; ``ListPriceDefaultTests`` pins the shipped default."""
 
 from __future__ import annotations
 
@@ -20,7 +23,16 @@ _EXPECTED_RUPEES = {
 }
 
 
-class OfferPriceTests(unittest.TestCase):
+class _OfferOn(unittest.TestCase):
+    """Run the test with the Diwali offer enabled, whatever the shipped default."""
+
+    def setUp(self):
+        p = mock.patch.object(plans, "DIWALI_OFFER_ACTIVE", True)
+        p.start()
+        self.addCleanup(p.stop)
+
+
+class OfferPriceTests(_OfferOn):
     def test_offer_prices(self):
         for plan, rupees in _EXPECTED_RUPEES.items():
             self.assertEqual(plans.offer_price_inr(plan), rupees, plan)
@@ -35,7 +47,7 @@ class OfferPriceTests(unittest.TestCase):
                 self.assertEqual(plans.offer_pct(plan), 0)
 
 
-class AmountPaiseTests(unittest.TestCase):
+class AmountPaiseTests(_OfferOn):
     def test_amount_paise_uses_offer_price(self):
         with mock.patch.object(payment.settings, "payment_amount_divisor", 1):
             self.assertEqual(payment.amount_paise(Plan.SINGLE_ARTIST), 143900)
@@ -46,7 +58,7 @@ class AmountPaiseTests(unittest.TestCase):
             self.assertEqual(payment.amount_paise(Plan.SINGLE_ARTIST), 1439)
 
 
-class VerifyAmountTests(unittest.TestCase):
+class VerifyAmountTests(_OfferOn):
     SECRET = "secret"
 
     def _verify(self, order_amount: int):
@@ -71,6 +83,25 @@ class VerifyAmountTests(unittest.TestCase):
     def test_rejects_list_price_order(self):
         with self.assertRaises(payment.PaymentError):
             self._verify(159900)
+
+
+class ListPriceDefaultTests(unittest.TestCase):
+    """Offer is off as shipped: customers see and pay the list price."""
+
+    def test_offer_is_off_by_default(self):
+        self.assertFalse(plans.DIWALI_OFFER_ACTIVE)
+
+    def test_no_plan_is_discounted(self):
+        for plan in Plan:
+            self.assertEqual(plans.offer_pct(plan), 0, plan)
+            self.assertEqual(plans.offer_price_inr(plan), plans.get_spec(plan).price_inr, plan)
+
+    def test_label_and_double_artist_charge_list_price(self):
+        self.assertEqual(plans.offer_price_inr(Plan.LABEL), 6999)
+        self.assertEqual(plans.offer_price_inr(Plan.DOUBLE_ARTIST), 2999)
+        with mock.patch.object(payment.settings, "payment_amount_divisor", 1):
+            self.assertEqual(payment.amount_paise(Plan.LABEL), 699900)
+            self.assertEqual(payment.amount_paise(Plan.DOUBLE_ARTIST), 299900)
 
 
 if __name__ == "__main__":

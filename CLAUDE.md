@@ -730,8 +730,9 @@ exposed. `SERVICE_ROLE_KEY` is server-only — never ship to client.
 ### Payments
 - **Diwali Offer (10% off, added 2026-11-11)** — `billing/plans.py` has `DIWALI_OFFER_ACTIVE` /
   `DIWALI_OFFER_PCT` / `DIWALI_OFFER_LABEL`, `offer_pct(plan)` and `offer_price_inr(plan)` (floor to whole
-  rupees; Free is never discounted). Currently hardcoded always-on; set `DIWALI_OFFER_ACTIVE = False` to
-  restore list prices. `payment.amount_paise` charges the offer price; `verify_payment` now rejects an order
+  rupees; Free is never discounted). **Currently OFF (removed 2026-12-20): list prices are shown and charged.** Set `DIWALI_OFFER_ACTIVE = True`
+  here AND in the frontend mirror to bring it back (they must always match, or the UI shows one price and
+  Razorpay charges another). `payment.amount_paise` charges the offer price; `verify_payment` now rejects an order
   whose Razorpay `amount` != `amount_paise(plan)`. `GET /billing/plans` returns `price_inr` (list) plus
   `offer_price_inr`/`offer_pct`/`offer_label`. `subscriptions.amount_paid_inr`/`discount_pct` (migration
   0016, must be run manually; `assign_plan` degrades without it) record what was paid; referral commission
