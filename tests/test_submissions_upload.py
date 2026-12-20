@@ -24,7 +24,6 @@ from app.core.r2_client import resolve_ext
 from app.main import app
 from app.modules.auth.dependencies import CurrentUser, get_current_user
 from app.modules.billing.plans import Plan
-from app.modules.submissions import limits as sub_limits
 from app.modules.submissions import router as sub_router
 
 JPEG = b"\xff\xd8\xff\xe0" + b"0" * 2048
@@ -47,6 +46,7 @@ class _Base(unittest.TestCase):
     def setUp(self):
         self.uploads: list[tuple[str, str, bytes]] = []
         self.saved: list[tuple[str, dict]] = []
+        self.saved_users: list[CurrentUser] = []
 
         def fake_upload(key, fileobj, content_type):
             # Must receive a file object (streaming), never pre-read bytes.
@@ -55,14 +55,14 @@ class _Base(unittest.TestCase):
 
         def fake_save(user, submission_type, data):
             self.saved.append((submission_type, data))
+            self.saved_users.append(user)
 
         self._patches = [
             patch.object(sub_router, "upload_fileobj", side_effect=fake_upload),
             patch.object(sub_router, "_save", side_effect=fake_save),
             patch.object(Settings, "r2_enabled", new_callable=PropertyMock, return_value=True),
-            # Hermetic: the release-quota guard reads the subscription; never hit a real DB.
-            patch.object(sub_limits, "load_subscription_strict", return_value=self.sub_row),
-            patch.object(sub_router, "get_subscription", return_value=self.sub_row),
+            # Hermetic: the live-plan lookup reads the subscription; never hit a real DB.
+            patch.object(sub_router, "get_subscription", side_effect=lambda _uid: self.sub_row),
             patch.object(sub_router, "mark_consumed"),
         ]
         self.upload_mock = self._patches[0].start()
@@ -220,48 +220,57 @@ class ResolveExtTests(unittest.TestCase):
                 self.assertEqual(resolve_ext(name, ct, kind), want)
 
 
-class SingleSongQuotaEndpointTests(_Base):
-    """One Single Song payment buys exactly one release, enforced on the server."""
+class SingleSongEndsAfterOneReleaseTests(_Base):
+    """A Single Song plan covers one release; after it the user is simply on Free.
+    Nothing is blocked: the next song is accepted as a Free-plan song."""
 
     plan = Plan.SINGLE_SONG
     sub_row = {"plan": "single-song", "status": "active", "started_at": "2026-01-01T00:00:00+00:00"}
 
-    def test_first_release_is_accepted_and_consumes_the_plan(self):
-        with patch.object(sub_limits, "releases_used_since", return_value=0):
-            resp = self.post_song(("c.jpg", JPEG, "image/jpeg"), ("a.wav", WAV, "audio/wav"))
+    def _post(self):
+        return self.post_song(("c.jpg", JPEG, "image/jpeg"), ("a.wav", WAV, "audio/wav"))
+
+    def test_first_release_is_accepted_tagged_single_song_and_consumes_the_plan(self):
+        resp = self._post()
         self.assertEqual(resp.status_code, 201, resp.text)
+        self.assertEqual(self.saved_users[-1].plan, Plan.SINGLE_SONG)
         sub_router.mark_consumed.assert_called_once_with("u-premal")
 
-    def test_second_release_is_403_before_anything_is_uploaded(self):
-        with patch.object(sub_limits, "releases_used_since", return_value=1):
-            resp = self.post_song(("c.jpg", JPEG, "image/jpeg"), ("a.wav", WAV, "audio/wav"))
-        self.assertEqual(resp.status_code, 403)
-        self.assertEqual(resp.json()["detail"]["error"], "release_quota_exceeded")
-        self.upload_mock.assert_not_called()   # no 50 MB WAV pushed to R2 for a blocked user
-        self.assertEqual(self.saved, [])
-        sub_router.mark_consumed.assert_not_called()
-
-    def test_album_endpoint_is_gated_too(self):
-        with patch.object(sub_limits, "releases_used_since", return_value=1):
-            resp = self.client.post("/submissions/album", data={"album_name": "X", "submission_type": "new_album"})
-        self.assertEqual(resp.status_code, 403)
-
-    def test_subscription_read_failure_blocks_instead_of_waving_through(self):
-        with patch.object(sub_limits, "load_subscription_strict", side_effect=RuntimeError("db down")):
-            resp = self.post_song(("c.jpg", JPEG, "image/jpeg"), ("a.wav", WAV, "audio/wav"))
-        self.assertEqual(resp.status_code, 503)
-        self.assertEqual(self.saved, [])
-
-    def test_unlimited_plan_is_never_blocked_or_consumed(self):
-        from app.modules.billing.plans import Plan as P
-
-        with patch.object(sub_limits, "load_subscription_strict",
-                          return_value={"plan": "starter", "status": "active", "started_at": "2026-01-01T00:00:00+00:00"}), \
-             patch.object(sub_router, "get_subscription",
-                          return_value={"plan": "starter", "status": "active"}):
-            resp = self.post_song(("c.jpg", JPEG, "image/jpeg"), ("a.wav", WAV, "audio/wav"))
+    def test_next_release_is_accepted_as_a_free_plan_song_not_blocked(self):
+        # Row after consumption: status flipped to expired. JWT may still say single-song.
+        self.sub_row = {"plan": "single-song", "status": "expired", "started_at": "2026-01-01T00:00:00+00:00"}
+        resp = self._post()
         self.assertEqual(resp.status_code, 201, resp.text)
+        self.assertEqual(self.saved_users[-1].plan, Plan.FREE)
+        self.upload_mock.assert_called()  # files were uploaded: nothing blocked it
+
+    def test_album_is_tagged_with_the_live_plan_too(self):
+        resp = self.client.post("/submissions/album", data={"album_name": "X", "submission_type": "new_album"})
+        self.assertEqual(resp.status_code, 201, resp.text)
+        self.assertEqual(self.saved_users[-1].plan, Plan.SINGLE_SONG)
+
+
+class FreeAndPaidPlansAreNeverCappedTests(_Base):
+    def test_free_user_is_accepted_and_nothing_is_consumed(self):
+        self.sub_row = {"plan": "free", "status": "active", "started_at": "2026-12-01T00:00:00+00:00"}
+        for _ in range(12):  # well past the 10 that an earlier build wrongly capped
+            resp = self.post_song(("c.jpg", JPEG, "image/jpeg"), ("a.wav", WAV, "audio/wav"))
+            self.assertEqual(resp.status_code, 201, resp.text)
+        self.assertEqual(self.saved_users[-1].plan, Plan.FREE)
         sub_router.mark_consumed.assert_not_called()
+
+    def test_paid_plan_is_never_consumed(self):
+        resp = self.post_song(("c.jpg", JPEG, "image/jpeg"), ("a.wav", WAV, "audio/wav"))
+        self.assertEqual(resp.status_code, 201, resp.text)
+        self.assertEqual(self.saved_users[-1].plan, Plan.SINGLE_ARTIST)
+        sub_router.mark_consumed.assert_not_called()
+
+    def test_expired_paid_plan_is_tagged_free(self):
+        self.sub_row = {"plan": "single-artist", "status": "active",
+                        "started_at": "2025-01-01T00:00:00+00:00", "expires_at": "2025-12-31T00:00:00+00:00"}
+        resp = self.post_song(("c.jpg", JPEG, "image/jpeg"), ("a.wav", WAV, "audio/wav"))
+        self.assertEqual(resp.status_code, 201, resp.text)
+        self.assertEqual(self.saved_users[-1].plan, Plan.FREE)
 
 
 if __name__ == "__main__":

@@ -931,9 +931,9 @@ async def update_user(user_id: str, body: AdminUserUpdate) -> dict:
 
             # Re-sending the plan the user already has LIVE must be a no-op. assign_plan()
             # resets started_at and re-activates the row, so doing it on every profile save
-            # would silently renew the plan for a year -- and, for Single Song, reset the
-            # release-quota window and hand out a second release. A lapsed/consumed row is
-            # not live, so choosing the plan again is still a deliberate renewal.
+            # would silently renew the plan for a year (and bring back a used-up Single Song).
+            # A lapsed/consumed row is not live, so choosing the plan again is still a
+            # deliberate renewal.
             already_live = (
                 prev_row is not None
                 and prev_plan == plan_changed.value

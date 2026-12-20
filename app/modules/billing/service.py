@@ -151,9 +151,9 @@ def assign_plan(
 def mark_consumed(user_id: str) -> None:
     """Flip a used-up single-song plan to ``expired``.
 
-    The release quota itself is enforced by counting submissions
-    (``submissions.limits``); this only makes the state visible everywhere that
-    reads ``status`` — the access-token hook, ``/billing/me`` and the admin list.
+    A Single Song plan covers one release. After it the user resolves to Free
+    everywhere that reads ``status`` (access-token hook, ``/billing/me``, admin
+    list), so their next song is a Free-plan song. Nothing is blocked.
     Best-effort: the submission is already saved, so a failure is logged, not raised.
     """
     try:

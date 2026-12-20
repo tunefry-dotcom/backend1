@@ -10,6 +10,16 @@ DSPs/stores, manage subscriptions, and get analytics. This repo is the
 **FastAPI backend**; the frontend is a separate React SPA at
 `C:\Users\ViditVaibhav\Desktop\tunefry frontend\TUNEFRY-FRONTEND`.
 
+## Working rules
+
+**Never make or take business/product decisions. Ask first.** Pricing, limits and caps,
+who gets what plan or access, referral/commission terms, what a user may or may not do,
+and anything that changes what customers pay or receive belong to the owner. If a request
+is ambiguous about any of these, or a technical fix would change them as a side effect,
+stop and ask before writing code. Do not add a rule "to be safe", widen a request's scope,
+or pick a default for a product question. State what is unclear and offer options; the
+owner decides.
+
 ## Stack
 
 | Layer | Technology |
@@ -75,9 +85,13 @@ python -m unittest discover -s tests -v
 
 ### Release quota, referral %, email change (Dec 2026)
 
-- `submissions/limits.py` enforces the Single Song cap server-side (count of release
-  submissions since `subscriptions.started_at`; reads the subscription *strictly* so a DB
-  error is a 503, never a free pass). `tests/test_release_quota.py`.
+- A Single Song plan covers one release. The first release marks the subscription
+  `expired` (`billing.service.mark_consumed`), so the user is Free from then on and their
+  next song is accepted as a Free-plan song. Nothing is blocked; Free has no release cap.
+  Each submission is tagged with the plan the user has *now* (`submissions/router.py`
+  `_live_user`), not the possibly-stale JWT plan. Paid plans last 365 days
+  (`assign_plan`); after that `effective_plan` / the JWT hook / the 6-hourly reaper in
+  `main.py` treat the user as Free. `tests/test_subscription_lifecycle.py`.
 - `referrals/settings.py` holds the admin-editable commission % (migration
   `0020_referral_settings.sql`, falls back to 10%). Tests that call `credit_referral` patch
   `referral_settings.commission_rate` so they stay offline.
