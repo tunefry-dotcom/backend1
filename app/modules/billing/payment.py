@@ -1,6 +1,6 @@
 """Razorpay payment helpers for plan upgrades.
 
-Server-authoritative: the amount is always derived from ``PLAN_SPECS`` here, never
+Server-authoritative: the amount is always derived server-side here (billing/pricing.py: DB list price + live offer), never
 taken from the client, and the payment signature is verified with the secret key
 before any plan is granted. The order is tagged with ``notes.user_id`` / ``notes.plan``
 so verification can bind the payment to the buyer and the tier they paid for.
@@ -19,10 +19,10 @@ from typing import Any
 import httpx
 
 from app.core.config import settings
-from app.modules.billing.plans import (
-    DIWALI_OFFER_LABEL,
-    Plan,
-    get_spec,
+from app.modules.billing.plans import Plan, get_spec
+from app.modules.billing.pricing import (
+    list_price_inr,
+    offer_label,
     offer_pct,
     offer_price_inr,
 )
@@ -46,7 +46,7 @@ def amount_paise(plan: Plan) -> int:
     ₹1439 with divisor 100 → 143900 // 100 = 1439 paise = ₹14.39.
     With divisor 1 → 143900 paise = ₹1439 (production).
     """
-    price_inr = offer_price_inr(plan)  # Diwali offer applied (list price if none)
+    price_inr = offer_price_inr(plan)  # live offer applied (list price if none)
     divisor = max(1, settings.payment_amount_divisor)
     return (price_inr * 100) // divisor
 
@@ -56,6 +56,8 @@ def create_order(user_id: str, plan: Plan) -> dict[str, Any]:
     auth = _check_enabled()
     spec = get_spec(plan)
     amount = amount_paise(plan)
+    list_price = list_price_inr(plan)
+    pct = offer_pct(plan)
 
     try:
         resp = httpx.post(
@@ -68,9 +70,9 @@ def create_order(user_id: str, plan: Plan) -> dict[str, Any]:
                 "notes": {
                     "user_id": user_id,
                     "plan": plan.value,
-                    "list_price_inr": str(spec.price_inr),
-                    "discount_pct": str(offer_pct(plan)),
-                    "offer": DIWALI_OFFER_LABEL if offer_pct(plan) else "",
+                    "list_price_inr": str(list_price),
+                    "discount_pct": str(pct),
+                    "offer": (offer_label(plan) or "") if pct else "",
                 },
             },
             timeout=10,
@@ -89,8 +91,8 @@ def create_order(user_id: str, plan: Plan) -> dict[str, Any]:
         "key_id": settings.razorpay_key_id,
         "plan": plan.value,
         "plan_name": spec.name,
-        "list_price_inr": spec.price_inr,
-        "offer_pct": offer_pct(plan),
+        "list_price_inr": list_price,
+        "offer_pct": pct,
     }
 
 

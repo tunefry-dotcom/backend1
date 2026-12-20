@@ -23,6 +23,7 @@ from app.core.config import settings
 from app.core.email import send_email, submission_review_email_html
 from app.core.r2_client import delete_keys, object_exists, presign_get, upload_bytes
 from app.core.supabase_client import get_service_client
+from app.modules.billing import pricing as pricing_svc
 from app.modules.billing.plans import Plan, get_spec
 from app.modules.billing.service import assign_plan
 from app.modules.blog import ai as blog_ai
@@ -1843,6 +1844,127 @@ async def update_fx_rate(body: FxRateUpdate) -> dict:
         "usd_to_inr": float(Decimal(str(row.get("usd_to_inr") or rate))),
         "updated_at": row.get("updated_at") or now,
     }
+
+
+# ---------------------------------------------------------------------------
+# Plans & Offers — admin-editable main prices + scheduled offer events.
+# Logic lives in billing/pricing.py; these handlers only map errors to HTTP.
+# ---------------------------------------------------------------------------
+
+
+class PlanPricesBody(BaseModel):
+    prices: dict[str, int]  # plan id -> main price in whole rupees
+
+
+class OfferBody(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+    label: Optional[str] = Field(default=None, max_length=60)  # badge text, e.g. "Christmas Offer"
+    enabled: bool = True
+    starts_at: str  # ISO-8601 WITH timezone offset
+    ends_at: str
+    prices: dict[str, Optional[int]]  # plan id -> offer price; null/absent = not discounted
+
+
+class OfferPatch(BaseModel):
+    name: Optional[str] = Field(default=None, min_length=1, max_length=80)
+    label: Optional[str] = Field(default=None, max_length=60)
+    enabled: Optional[bool] = None
+    starts_at: Optional[str] = None
+    ends_at: Optional[str] = None
+    prices: Optional[dict[str, Optional[int]]] = None
+
+
+def _pricing_db_error(exc: Exception) -> HTTPException:
+    _log.warning("admin pricing DB error: %s", exc)
+    return HTTPException(
+        status_code=status.HTTP_502_BAD_GATEWAY,
+        detail="Could not reach the pricing tables. Has migration 0019 been run?",
+    )
+
+
+@router.get("/pricing", dependencies=[Depends(_require_admin)])
+async def get_pricing_admin() -> dict:
+    try:
+        return await run_in_threadpool(pricing_svc.admin_snapshot)
+    except Exception as exc:
+        raise _pricing_db_error(exc) from exc
+
+
+@router.put("/pricing/plans", dependencies=[Depends(_require_admin)])
+async def update_plan_prices(body: PlanPricesBody) -> dict:
+    try:
+        cleaned = pricing_svc.validate_list_prices(body.prices)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+    try:
+        await run_in_threadpool(pricing_svc.set_list_prices, cleaned)
+        return await run_in_threadpool(pricing_svc.admin_snapshot)
+    except Exception as exc:
+        raise _pricing_db_error(exc) from exc
+
+
+@router.post("/pricing/offers", dependencies=[Depends(_require_admin)])
+async def create_pricing_offer(body: OfferBody) -> dict:
+    try:
+        list_prices = await run_in_threadpool(pricing_svc.current_list_prices_fresh)
+        prices, starts, ends = pricing_svc.validate_offer(body.prices, list_prices, body.starts_at, body.ends_at)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+    except Exception as exc:
+        raise _pricing_db_error(exc) from exc
+    try:
+        await run_in_threadpool(
+            lambda: pricing_svc.create_offer(
+                name=body.name.strip(), label=(body.label or "").strip() or None,
+                enabled=body.enabled, prices=prices, starts=starts, ends=ends,
+            )
+        )
+        return await run_in_threadpool(pricing_svc.admin_snapshot)
+    except Exception as exc:
+        raise _pricing_db_error(exc) from exc
+
+
+@router.patch("/pricing/offers/{offer_id}", dependencies=[Depends(_require_admin)])
+async def update_pricing_offer(offer_id: str, body: OfferPatch) -> dict:
+    try:
+        existing = await run_in_threadpool(pricing_svc.get_offer, offer_id)
+        list_prices = await run_in_threadpool(pricing_svc.current_list_prices_fresh)
+    except Exception as exc:
+        raise _pricing_db_error(exc) from exc
+    if not existing:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Offer not found")
+
+    sent = body.model_dump(exclude_unset=True)
+    merged_prices = sent["prices"] if "prices" in sent else existing.get("prices") or {}
+    try:
+        prices, starts, ends = pricing_svc.validate_offer(
+            merged_prices, list_prices,
+            sent.get("starts_at", existing["starts_at"]), sent.get("ends_at", existing["ends_at"]),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+
+    fields: dict[str, Any] = {"prices": prices, "starts_at": starts.isoformat(), "ends_at": ends.isoformat()}
+    if "name" in sent and sent["name"] is not None:
+        fields["name"] = sent["name"].strip()
+    if "label" in sent:
+        fields["label"] = (sent["label"] or "").strip() or None
+    if "enabled" in sent and sent["enabled"] is not None:
+        fields["enabled"] = sent["enabled"]
+    try:
+        await run_in_threadpool(pricing_svc.update_offer, offer_id, fields)
+        return await run_in_threadpool(pricing_svc.admin_snapshot)
+    except Exception as exc:
+        raise _pricing_db_error(exc) from exc
+
+
+@router.delete("/pricing/offers/{offer_id}", dependencies=[Depends(_require_admin)])
+async def delete_pricing_offer(offer_id: str) -> dict:
+    try:
+        await run_in_threadpool(pricing_svc.delete_offer, offer_id)
+        return await run_in_threadpool(pricing_svc.admin_snapshot)
+    except Exception as exc:
+        raise _pricing_db_error(exc) from exc
 
 
 @router.post("/song-stats/import", dependencies=[Depends(_require_admin)])

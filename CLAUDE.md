@@ -106,6 +106,7 @@ app/
       service.py              # subscriptions table R/W (service-role); effective_plan
       dependencies.py         # require_feature(...) FastAPI route guard
       payment.py              # Razorpay order creation + HMAC-SHA256 verify
+      pricing.py              # live prices: DB list price + scheduled offer events (60s cache, never raises)
       router.py               # /billing/* endpoints
       schemas.py              # PlanSummary, MyPlanResponse, order/verify DTOs
     profile/
@@ -370,6 +371,11 @@ already returns `created_at` and `data.go_live_date` verbatim.
 | GET | `/admin/song-stats/submissions/{email}` | This artist's submissions (title + type + status) — powers the manual-add modal's song picker |
 | GET | `/admin/fx-rate` | Returns the **centrally-stored** USD→INR rate used by every subsequent Excel import for every artist: `{usd_to_inr: float\|None, updated_at: str\|None}` (both null until an admin sets it once via PUT). Set once here — never re-entered per artist/per upload |
 | PUT | `/admin/fx-rate` | Body `{usd_to_inr: "83.50"}` (Decimal string, must be `> 0` else 422). Upserts `fx_rate_settings` id=1. Every future `/admin/song-stats/import` call for any artist immediately picks up the new rate — no redeploy, no per-upload field |
+| GET | `/admin/pricing` | Plans & Offers screen data, read fresh: `{plans:[{plan,name,price_inr,offer_price_inr,offer_pct,updated_at}], offers:[{id,name,label,enabled,starts_at,ends_at,prices,status}], active_offer_id}`. `status` ∈ `live`/`scheduled`/`ended`/`off`. 502 "run migration 0019" if the tables are missing |
+| PUT | `/admin/pricing/plans` | `{prices: {plan: int}}` — set main prices (whole rupees ≥ 1; Free is fixed at 0 → 422). Takes effect for checkout and every pricing page within ~60s (the writing worker immediately) |
+| POST | `/admin/pricing/offers` | Create an event. `{name, label?, enabled, starts_at, ends_at, prices: {plan: int\|null}}`. Timestamps **must carry a UTC offset** (naive → 422; the admin UI sends IST `+05:30`). Validation (`pricing.validate_offer`): `ends_at > starts_at`, each offer ≥ ₹1 and **strictly below** that plan's main price, Free never discounted, unknown plan → 422, at least one plan priced. Null/absent plan = not discounted |
+| PATCH | `/admin/pricing/offers/{id}` | Partial edit (name/label/enabled/window/prices); merged with the stored row and re-validated as a whole. 404 if unknown |
+| DELETE | `/admin/pricing/offers/{id}` | Remove an event |
 | POST | `/admin/song-stats/import` | **Bulk per-artist Excel import** — zero AI/LLM parsing, pure deterministic column matching. Multipart `file` (`.xlsx` only, ≤10 MB) + `email` (`Form`) — **no rate field**; the rate always comes from `fx_rate_settings` (fetched fresh at the top of the handler). 422 `{"error": "usd_to_inr_not_set", ...}` before touching the file if no rate was ever set. Required columns (case-insensitive): `Song, Streams, Revenue, Month, Year, Platform`; missing any → 422 naming them. `Country`/`ArtistName` optional. Rows capped at 20,000 (422 beyond that); blank rows skipped; `Month` must be a full English name; `Streams`/`Revenue`/`Year` must be numeric and non-negative (422 with the exact row number otherwise). Rows are aggregated across `Country` (grain is `song, platform, month, year` — song_stats has no country column), `Revenue` (USD) × the stored rate → INR. Songs already on file (normalized-title match) get their `submission_id`/`artist_name` reused and are updated; unrecognized titles are inserted new, with `submission_id` best-effort resolved from this email's `submissions` (same title-fallback `admin_list_artist_submissions` already uses) and `artist_name` taken from the email's existing song_stats or, failing that, the file's own `ArtistName` column. Written via the same idempotent `song_stats.upsert(..., on_conflict="user_email,song_title,platform,period_month,period_year")` the manual-add endpoint uses — re-uploading the same file/month overwrites cleanly, never double-counts. Calls `recompute_balance()` afterward. Returns `{"imported": {songs_new, songs_updated, rows_written, total_streams, total_revenue_inr}, "rows": [...], "balance": {...}, "warnings": [...]}` — `warnings` fires when the file's `ArtistName` doesn't normalize-match the artist_name already on record for this email (wrong-file-wrong-account sanity check) |
 
 ### Artist reviews (home "Our Artists & Projects" + "Trusted by thousands", /reviews pages)
@@ -568,6 +574,7 @@ All migrations are SQL files run once manually in Supabase SQL editor:
 | `0018_blog_seo.sql` | Additive + idempotent: `blog_posts.focus_keyword`, `meta_description` (CHECK ≤160), `image_alt`, `previous_slugs text[] default '{}'` + GIN index. Run manually in the Supabase SQL editor; until then the API degrades (SEO fields not stored, old slugs don't redirect). |
 | `0016_subscription_amount_paid.sql` | Additive: `subscriptions.amount_paid_inr numeric` + `discount_pct integer` (what the buyer actually paid after the Diwali offer). Idempotent (`add column if not exists`). |
 | `0017_artist_reviews.sql` | `public.artist_reviews` — home flip cards (`kind='showcase'`: track link/name, `cover_image_key`, genre, city, `video_key`/`video_content_type`/`video_duration_s`) and quote cards (`kind='quote'`: `artist_spotify_url`, `artist_image_key`, role) sharing `slug` (UNIQUE, `{artist}-tunefry-review`), `is_published`, `sort_order`, `review_text`, `rating` (1–5, nullable), `published_at`. Index `(kind, is_published, sort_order)`. RLS: anon/authenticated read published rows only; service-role writes. Idempotent. Until it is run, public `/reviews` returns `[]` and the home page shows its fallbacks. |
+| `0019_plan_pricing_and_offers.sql` | Additive + idempotent. `public.plan_pricing` (`plan` PK, `price_inr`, seeded with today's prices) and `public.pricing_offers` (`id`, `name`, `label`, `enabled`, `starts_at`/`ends_at` CHECK `ends_at > starts_at`, `prices jsonb` plan→offer price). RLS on, no policies — service-role only. Until it is run, `billing/pricing.py` falls back to the prices hardcoded in `billing/plans.py` and no offer. |
 
 RLS summary:
 - `subscriptions`: user reads own row; service-role writes only.
@@ -728,18 +735,31 @@ exposed. `SERVICE_ROLE_KEY` is server-only — never ship to client.
   per step, don't share one blanket except.
 
 ### Payments
-- **Diwali Offer (10% off, added 2026-11-11)** — `billing/plans.py` has `DIWALI_OFFER_ACTIVE` /
-  `DIWALI_OFFER_PCT` / `DIWALI_OFFER_LABEL`, `offer_pct(plan)` and `offer_price_inr(plan)` (floor to whole
-  rupees; Free is never discounted). **Currently OFF (removed 2026-12-20): list prices are shown and charged.** Set `DIWALI_OFFER_ACTIVE = True`
-  here AND in the frontend mirror to bring it back (they must always match, or the UI shows one price and
-  Razorpay charges another). `payment.amount_paise` charges the offer price; `verify_payment` now rejects an order
-  whose Razorpay `amount` != `amount_paise(plan)`. `GET /billing/plans` returns `price_inr` (list) plus
-  `offer_price_inr`/`offer_pct`/`offer_label`. `subscriptions.amount_paid_inr`/`discount_pct` (migration
+- **Plan prices + offers are admin-controlled (2026-12-20)** — `billing/pricing.py` is the single source of truth
+  for what a plan costs *now*: `plan_pricing` (main price per plan) + `pricing_offers` (named events such as
+  Diwali / Christmas with a per-plan offer price and a start/end window), both edited from the secret panel's
+  **Plans & Offers** screen (`/admin/pricing*`). `plans.py` keeps only the built-in default `price_inr` (the fallback).
+  `list_price_inr` / `offer_price_inr` / `offer_pct` / `offer_label` / `offer_ends_at` read the rows through a
+  60s TTL cache (`invalidate()` after every admin write); the offer *window* is checked against the clock on
+  every call, so scheduled offers start/stop on time regardless of cache age. **Reads never raise**: a DB error
+  or missing table serves the last good snapshot, else the built-in prices with no offer. Overlapping events →
+  latest `starts_at` wins; an offer price not strictly below the main price is ignored at read time too (e.g.
+  after the main price is edited down). `payment.amount_paise` charges `offer_price_inr`; `verify_payment`
+  rejects an order whose Razorpay `amount` != `amount_paise(plan)` (so an order created before an offer ended is
+  rejected after it ends — the buyer just retries). `GET /billing/plans` returns `price_inr` (main),
+  `offer_price_inr`, `offer_pct`, `offer_label`, `offer_ends_at`, and is what **every** pricing surface renders —
+  the frontend has no price constants of its own beyond a fallback catalogue, which is what fixed the
+  2026-12-20 incident (frontend showed ₹6,999 while the backend charged the ₹6,299 offer: the offer was a
+  hardcoded flag in each repo and the two drifted). `subscriptions.amount_paid_inr`/`discount_pct` (migration
   0016, must be run manually; `assign_plan` degrades without it) record what was paid; referral commission
   (`credit_referral(amount_paid_inr=...)`) and `/admin/purchases` revenue use the paid amount, falling back
-  to list price for admin grants/legacy rows. Frontend mirror: `src/data/plans.jsx` (`withOffer`,
-  `offerAmount`) — keep in sync with the backend constants.
-- Amount is derived server-side from `PLAN_SPECS` — never trust the client.
+  to the built-in list price for admin grants/legacy rows (deliberately NOT the live price, so editing a price
+  never rewrites past revenue). Extra-artist price (₹1,260, Label plan) is still a constant in the frontend
+  `Checkout.jsx`. Frontend: `src/lib/usePricing.js` (hook), `applyPricing`/`priceFor` in `src/data/plans.jsx`,
+  `src/pages/admin/PricingView.jsx`; `/` and `/pricing` are server-rendered per request with the catalogue in
+  `__INITIAL_DATA__` (`/pricing` is no longer prerendered and has its own `vercel.json` rewrite), while
+  `/checkout` and `/plan` show a placeholder and keep the pay buttons disabled until prices load.
+- Amount is derived server-side from `pricing.py` (DB price + live offer) — never trust the client.
 - `PAYMENT_AMOUNT_DIVISOR=100` → ₹14.99 charged as ₹0.15 for QA.
 - Replay protection: payment_id tracked to prevent duplicate plan grants.
 - Uses httpx instead of the official Razorpay SDK (avoids setuptools issues on

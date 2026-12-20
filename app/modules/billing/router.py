@@ -27,13 +27,17 @@ from app.core.supabase_client import get_supabase
 from app.modules.auth.cookies import set_session_cookies
 from app.modules.auth.dependencies import CurrentUser, get_current_user
 from app.modules.billing.plans import (
-    DIWALI_OFFER_LABEL,
     PLAN_RANK,
     Feature,
     Plan,
     entitlements,
     get_spec,
     min_plan_for,
+)
+from app.modules.billing.pricing import (
+    list_price_inr,
+    offer_ends_at,
+    offer_label,
     offer_pct,
     offer_price_inr,
 )
@@ -63,10 +67,11 @@ def _plan_summary(plan: Plan) -> PlanSummary:
     return PlanSummary(
         id=plan,
         name=spec.name,
-        price_inr=spec.price_inr,
+        price_inr=list_price_inr(plan),
         offer_price_inr=offer_price_inr(plan),
         offer_pct=offer_pct(plan),
-        offer_label=DIWALI_OFFER_LABEL if offer_pct(plan) else None,
+        offer_label=offer_label(plan),
+        offer_ends_at=offer_ends_at(plan),
         royalty_pct=spec.royalty_pct,
         max_releases=spec.max_releases,
         max_artists=spec.max_artists,

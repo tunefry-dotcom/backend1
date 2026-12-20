@@ -18,6 +18,7 @@ class PlanSummary(BaseModel):
     offer_price_inr: int  # price actually charged (== price_inr when no offer)
     offer_pct: int = 0  # 0 => no offer on this plan
     offer_label: Optional[str] = None
+    offer_ends_at: Optional[str] = None  # ISO-8601 UTC; when the live offer stops
     royalty_pct: int
     max_releases: Optional[int]  # None => unlimited
     max_artists: Optional[int]  # None => unlimited
