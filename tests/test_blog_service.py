@@ -482,5 +482,18 @@ class ListAdminPostsTests(unittest.TestCase):
         self.assertEqual(result[0]["status"], "pending")
 
 
+class PlainTextTests(unittest.TestCase):
+    def test_strips_every_editor_syntax(self):
+        body = (
+            "#### Head\n![cover alt](blog/a-blog-123abc.webp)\n"
+            'A *slanted* **bold** <u>line</u> with [a link](https://x.com/a_(b) "nofollow") '
+            'and <a href="/pricing">plans</a>.'
+        )
+        self.assertEqual(blog_service.plain_text(body), "Head A slanted bold line with a link and plans.")
+
+    def test_leaves_stars_and_underscores_that_are_not_markup(self):
+        self.assertEqual(blog_service.plain_text("period_month is 5*3*2"), "period_month is 5*3*2")
+
+
 if __name__ == "__main__":
     unittest.main()

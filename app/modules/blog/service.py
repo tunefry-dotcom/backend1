@@ -226,18 +226,27 @@ async def save_blog_image(file: UploadFile, *, author_name: str = "", title: str
 _TABLE_SEPARATOR_RE = re.compile(r"^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$")
 
 
+# Mirrors the inline syntax of the frontend's src/lib/blogBody.js.
+_IMAGE_LINE_RE = re.compile(r"^\s*!\[[^\]]*\]\([^)]*\)\s*$")
+_LINK_RE = re.compile(r'\[([^\]\n]+)\]\((?:[^()\s]|\([^()\s]*\))+(?:\s+"nofollow")?\)')
+_INLINE_TAG_RE = re.compile(r"</?(?:strong|b|em|i|u)>|<a\s[^<>]*>|</a>", re.IGNORECASE)
+_ITALIC_RE = re.compile(r"(?<![\w*])\*(?!\*)([^*\s](?:[^*\n]*?[^*\s])?)\*(?![\w*])")
+
+
 def plain_text(body: str) -> str:
-    """Strip the blog's markdown subset (## headings, lists, tables, **bold**)
-    so excerpts and meta descriptions read as prose."""
+    """Strip the blog's markdown subset (headings, lists, tables, emphasis,
+    links, images) so excerpts and meta descriptions read as prose."""
     lines = []
     for line in (body or "").splitlines():
-        if _TABLE_SEPARATOR_RE.match(line):
+        if _TABLE_SEPARATOR_RE.match(line) or _IMAGE_LINE_RE.match(line):
             continue
         line = re.sub(r"^\s*#{1,6}\s+", "", line)
         line = re.sub(r"^\s*(?:[-*•]|\d+[.)])\s+", "", line)
         line = line.strip().strip("|").replace("|", " · ")
         lines.append(line)
-    text = " ".join(lines).replace("**", "")
+    text = _LINK_RE.sub(r"\1", " ".join(lines))
+    text = _INLINE_TAG_RE.sub("", text).replace("**", "")
+    text = _ITALIC_RE.sub(r"\1", text)
     return re.sub(r"\s+", " ", text).strip()
 
 
