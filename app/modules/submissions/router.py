@@ -29,6 +29,7 @@ from app.core.supabase_client import get_service_client
 from app.modules.auth.dependencies import CurrentUser, get_current_user
 from app.modules.billing.plans import Plan
 from app.modules.billing.service import effective_plan, get_subscription, mark_consumed
+from app.modules.submissions.limits import assert_release_quota
 
 _log = logging.getLogger(__name__)
 
@@ -236,6 +237,8 @@ async def submit_song(
     request: Request,
     current_user: Annotated[CurrentUser, Depends(get_current_user)],
 ) -> dict:
+    # Before the body is parsed, so a refused release uploads nothing.
+    await run_in_threadpool(assert_release_quota, current_user)
     data = await _parse_form(request, user=current_user)
     sub_type = data.pop("submission_type", "new_song")
     if sub_type not in ("new_song", "transfer_song"):
@@ -250,6 +253,8 @@ async def submit_album(
     request: Request,
     current_user: Annotated[CurrentUser, Depends(get_current_user)],
 ) -> dict:
+    # Before the body is parsed, so a refused release uploads nothing.
+    await run_in_threadpool(assert_release_quota, current_user)
     data = await _parse_form(request, user=current_user)
     sub_type = data.pop("submission_type", "new_album")
     if sub_type not in ("new_album", "transfer_album"):

@@ -86,8 +86,15 @@ python -m unittest discover -s tests -v
 ### Release quota, referral %, email change (Dec 2026)
 
 - A Single Song plan covers one release. The first release marks the subscription
-  `expired` (`billing.service.mark_consumed`), so the user is Free from then on and their
-  next song is accepted as a Free-plan song. Nothing is blocked; Free has no release cap.
+  `expired` (`billing.service.mark_consumed`), so the user is Free from then on.
+- **Free is capped at 10 releases** (owner's decision 2026-12-27, replacing the
+  2026-12-20 "no cap"). `submissions/limits.py` counts every non-declined release the
+  account has ever made (old-site ones included) and 403s `release_quota_exceeded`
+  before the upload is parsed; it fails closed (503). Applies to the *effective* plan, so
+  lapsed paid / used Single Song users are held to it. Paid plans are never counted.
+  `/billing/me` returns `releases_used`, `releases_remaining` (null on paid),
+  `release_locked`. `tests/test_release_quota.py`; tests that post to `/submissions/*`
+  must patch `sub_router.assert_release_quota` or the DB.
   Each submission is tagged with the plan the user has *now* (`submissions/router.py`
   `_live_user`), not the possibly-stale JWT plan. Paid plans last 365 days
   (`assign_plan`); after that `effective_plan` / the JWT hook / the 6-hourly reaper in

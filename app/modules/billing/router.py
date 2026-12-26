@@ -59,6 +59,7 @@ from app.modules.billing.service import (
 )
 from app.modules.profile import service as profile_service
 from app.modules.referrals.service import credit_referral
+from app.modules.submissions.limits import quota_state
 
 router = APIRouter(prefix="/billing", tags=["billing"])
 
@@ -85,10 +86,17 @@ def _plan_summary(plan: Plan) -> PlanSummary:
 def _my_plan_response(
     plan: Plan,
     row: dict | None = None,
+    user: CurrentUser | None = None,
 ) -> MyPlanResponse:
     """Build the entitlement + lifecycle payload (shared by /me and /change-plan)."""
     spec = get_spec(plan)
     life = lifecycle(row)
+    quota = {"used": 0, "remaining": None, "locked": False}
+    if user is not None and plan is Plan.FREE:
+        try:
+            quota = quota_state(user.email, row)
+        except Exception as exc:  # display only; uploads are enforced in submissions.limits
+            _log.warning("quota_state failed for %s: %s", user.id, exc)
     return MyPlanResponse(
         plan=plan,
         name=spec.name,
@@ -108,6 +116,9 @@ def _my_plan_response(
         # Column exists (0005_plan_confirmed.sql). Default False so a new user
         # who hasn't visited /plan yet is correctly gated by PlanGate.
         plan_confirmed=row.get("plan_confirmed", False) if row else False,
+        releases_used=quota["used"],
+        releases_remaining=quota["remaining"],
+        release_locked=quota["locked"],
     )
 
 
@@ -133,7 +144,7 @@ async def my_plan(
     """
     row = get_subscription(current_user.id)
     plan = effective_plan(row) if row else current_user.plan
-    return _my_plan_response(plan, row)
+    return _my_plan_response(plan, row, current_user)
 
 
 @router.post("/select-free", response_model=MyPlanResponse)
@@ -150,7 +161,7 @@ async def select_free_plan(
     """
     row = assign_plan(current_user.id, Plan.FREE)
     _refresh_session(response, refresh_token)
-    return _my_plan_response(Plan.FREE, row)
+    return _my_plan_response(Plan.FREE, row, current_user)
 
 
 @router.post("/change-plan", response_model=MyPlanResponse)
@@ -177,7 +188,7 @@ async def change_plan(
         )
 
     _refresh_session(response, refresh_token)
-    return _my_plan_response(body.plan, row)
+    return _my_plan_response(body.plan, row, current_user)
 
 
 def _refresh_session(response: Response, refresh_token: str | None) -> None:
@@ -304,4 +315,4 @@ async def verify_payment_and_upgrade(
     )
 
     _refresh_session(response, refresh_token)
-    return _my_plan_response(body.plan, row)
+    return _my_plan_response(body.plan, row, current_user)

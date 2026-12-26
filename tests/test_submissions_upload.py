@@ -64,6 +64,8 @@ class _Base(unittest.TestCase):
             # Hermetic: the live-plan lookup reads the subscription; never hit a real DB.
             patch.object(sub_router, "get_subscription", side_effect=lambda _uid: self.sub_row),
             patch.object(sub_router, "mark_consumed"),
+            # The Free cap has its own tests (test_release_quota.py); unpatched it reads the DB.
+            patch.object(sub_router, "assert_release_quota"),
         ]
         self.upload_mock = self._patches[0].start()
         for p in self._patches[1:]:

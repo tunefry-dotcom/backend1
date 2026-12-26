@@ -46,6 +46,10 @@ class MyPlanResponse(BaseModel):
     expires_at: Optional[str] = None
     days_remaining: Optional[int] = None
     plan_confirmed: bool = False
+    # Free-plan release cap. releases_remaining is null on paid plans.
+    releases_used: int = 0
+    releases_remaining: Optional[int] = None
+    release_locked: bool = False
 
 
 class ChangePlanRequest(BaseModel):
