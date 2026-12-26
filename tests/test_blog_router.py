@@ -120,6 +120,15 @@ class AdminBlogEndpointTests(unittest.TestCase):
             )
         self.assertEqual(resp.status_code, 400)
 
+    def test_publish_at_in_the_past_or_without_offset_returns_422(self):
+        payload = {"final_title": "T", "final_body": "B", "category": "informative",
+                   "cover_image_keys": ["blog/a.webp"]}
+        for publish_at in ("2020-01-01T10:00:00+05:30", "2099-01-01T10:00:00"):
+            resp = self.client.post(
+                "/admin/blog/tunefry", json={**payload, "publish_at": publish_at}, headers=self.headers,
+            )
+            self.assertEqual(resp.status_code, 422, publish_at)
+
     def test_approve_success_sets_published_at_and_notifies_artist(self):
         row = {
             "id": "p1", "status": "pending", "author_type": "artist", "author_email": "artist@example.com",

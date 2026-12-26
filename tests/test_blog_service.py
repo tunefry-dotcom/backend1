@@ -211,6 +211,28 @@ class CreateTunefryPostTests(unittest.TestCase):
         self.assertEqual(inserted["cover_image_keys"], ["blog/one.jpg", "blog/two.jpg"])
 
 
+class ScheduledPostTests(unittest.TestCase):
+    ROW = {"id": "p-sched", "slug": "later-post", "author_type": "tunefry", "category": "informative",
+           "status": "approved", "final_title": "Later", "final_body": "Body",
+           "published_at": "2099-01-01T00:00:00+00:00", "previous_slugs": ["old-later-post"]}
+
+    def _client(self, **over):
+        return FakeClient({"blog_posts": FakeQuery(data=[{**self.ROW, **over}])})
+
+    def test_future_post_is_hidden_from_every_public_read(self):
+        with patch.object(blog_service, "get_service_client", return_value=self._client()):
+            self.assertEqual(blog_service.list_public_posts(category=None, page=1, per_page=10)["total"], 0)
+            self.assertIsNone(blog_service.get_post_by_slug("later-post"))
+            self.assertIsNone(blog_service.get_post_by_slug("old-later-post"))
+            self.assertEqual(blog_service.list_related_posts("later-post"), [])
+
+    def test_post_shows_once_its_time_has_passed(self):
+        client = self._client(published_at="2020-01-01T00:00:00+00:00")
+        with patch.object(blog_service, "get_service_client", return_value=client):
+            self.assertEqual(blog_service.list_public_posts(category=None, page=1, per_page=10)["total"], 1)
+            self.assertIsNotNone(blog_service.get_post_by_slug("later-post"))
+
+
 class ReviewPostTests(unittest.TestCase):
     def _client_with_row(self, row: dict) -> FakeClient:
         return FakeClient({"blog_posts": FakeQuery(data=[row])})

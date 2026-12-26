@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from typing import Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 Category = Literal["artist_journey", "song_release", "informative", "success_story"]
 AuthorType = Literal["artist", "tunefry"]
@@ -157,6 +158,18 @@ class AdminTunefryPublishRequest(SeoFields):
     final_body: str = Field(min_length=1, max_length=MAX_BODY_CHARS)
     category: Category
     cover_image_keys: list[str] = Field(min_length=1, max_length=2)
+    publish_at: Optional[datetime] = None  # future time = scheduled post
+
+    @field_validator("publish_at")
+    @classmethod
+    def _publish_at_is_future(cls, v: Optional[datetime]) -> Optional[datetime]:
+        if v is None:
+            return None
+        if v.tzinfo is None:
+            raise ValueError("publish_at must include a UTC offset, e.g. +05:30")
+        if v <= datetime.now(timezone.utc):
+            raise ValueError("publish_at must be in the future")
+        return v
 
 
 class EditPostRequest(SeoFields):

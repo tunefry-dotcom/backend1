@@ -377,8 +377,10 @@ def create_tunefry_post(
     focus_keyword: Optional[str] = None,
     meta_description: Optional[str] = None,
     image_alt: Optional[str] = None,
+    publish_at: Optional[datetime] = None,
 ) -> dict[str, Any]:
     now = datetime.now(timezone.utc).isoformat()
+    published_at = publish_at.astimezone(timezone.utc).isoformat() if publish_at else now
     chosen = resolve_admin_slug(slug) if slug and slug.strip() else build_slug(TUNEFRY_AUTHOR, final_title)
     row = _insert_with_slug(
         chosen,
@@ -394,7 +396,7 @@ def create_tunefry_post(
             "final_body": final_body,
             "cover_image_keys": cover_image_keys,
             "reviewed_at": now,
-            "published_at": now,
+            "published_at": published_at,
             "image_alt": default_image_alt(TUNEFRY_AUTHOR, final_title),
             **_seo_update(focus_keyword=focus_keyword, meta_description=meta_description, image_alt=image_alt),
         },
@@ -589,6 +591,16 @@ def set_flags(post_id: str, *, is_featured: Optional[bool], is_popular: Optional
 
 # --- Reads ------------------------------------------------------------
 
+def _visible(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Drop scheduled posts: approved, but `published_at` is still ahead.
+    Every public read must go through this."""
+    now = datetime.now(timezone.utc)
+    return [
+        r for r in rows
+        if not r.get("published_at")
+        or datetime.fromisoformat(str(r["published_at"]).replace("Z", "+00:00")) <= now
+    ]
+
 def list_public_posts(*, category: Optional[str], q: Optional[str] = None, page: int, per_page: int) -> dict[str, Any]:
     svc = get_service_client()
     per_page = max(1, min(per_page, 15))
@@ -598,7 +610,7 @@ def list_public_posts(*, category: Optional[str], q: Optional[str] = None, page:
     if category:
         query = query.eq("category", category)
     res = query.order("published_at", desc=True).execute()
-    rows = res.data or []
+    rows = _visible(res.data or [])
 
     if q and q.strip():
         term = q.strip().lower()
@@ -627,7 +639,7 @@ def list_public_posts(*, category: Optional[str], q: Optional[str] = None, page:
 def get_post_by_slug(slug: str) -> Optional[dict[str, Any]]:
     svc = get_service_client()
     res = svc.table(_TABLE).select("*").eq("slug", slug).eq("status", "approved").limit(1).execute()
-    rows = res.data or []
+    rows = _visible(res.data or [])
     if rows:
         return to_detail(rows[0])
     # An old URL: the returned detail carries the current slug, and the
@@ -640,7 +652,7 @@ def get_post_by_slug(slug: str) -> Optional[dict[str, Any]]:
     except Exception as exc:  # noqa: BLE001 - migration 0018 not applied yet
         _log.debug("previous_slugs lookup skipped: %s", exc)
         return None
-    moved = [r for r in (prev.data or []) if slug in (r.get("previous_slugs") or [])]
+    moved = [r for r in _visible(prev.data or []) if slug in (r.get("previous_slugs") or [])]
     return to_detail(moved[0]) if moved else None
 
 
@@ -661,7 +673,7 @@ def list_related_posts(slug: str, *, limit: int = 6) -> list[dict[str, Any]]:
         .order("published_at", desc=True)
         .execute()
     )
-    related = [r for r in (res.data or []) if r.get("id") != current_id]
+    related = [r for r in _visible(res.data or []) if r.get("id") != current_id]
     return [to_summary(r) for r in related[:limit]]
 
 

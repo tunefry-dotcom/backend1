@@ -2516,6 +2516,7 @@ async def admin_publish_tunefry_post(body: AdminTunefryPublishRequest) -> AdminP
             focus_keyword=body.focus_keyword,
             meta_description=body.meta_description,
             image_alt=body.image_alt,
+            publish_at=body.publish_at,
         )
     except SlugTaken as exc:
         raise _slug_taken_http(exc) from exc
