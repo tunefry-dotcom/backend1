@@ -182,6 +182,7 @@ supabase/
 
 Path: `C:\Users\ViditVaibhav\Desktop\tunefry frontend\TUNEFRY-FRONTEND`
 (note the nested `TUNEFRY-FRONTEND` folder — it holds `index.html`, `src/`, `package.json`, and its own `.git`)
+GitHub: https://github.com/tunefry-dotcom/TUNEFRY-FRONTEND.git (backend: https://github.com/tunefry-dotcom/backend1.git)
 
 **Google Analytics 4 (`G-LJLRGNJHSP`)** — added as a second `gtag('config', ...)`
 line in the same `index.html` snippet (no second `<script src>`). SPA route
@@ -462,8 +463,11 @@ Frontend: `src/lib/reviews.js`, `src/seo/reviewSeo.js` (titles/meta/JSON-LD, uni
   - `## ` / `### ` headings
   - `- ` bullets and `1. ` numbered lists
   - pipe tables with a `|---|` row
-  - `**bold**`
-- `service.plain_text()` strips that syntax for excerpts. Old posts render unchanged.
+  - `####` headings, `**bold**`, `*italic*` (not `_x_`), `<u>underline</u>`
+  - links `[text](url)` / `[text](url "nofollow")` (only http(s), mailto, `/path`, `#id`; external open in a new tab)
+  - `![alt](blog/key)` on its own line places a non-cover image (the 2-image limit is unchanged)
+- `service.plain_text()` strips that syntax for excerpts: change it together with `blogBody.js`. Old posts render unchanged.
+- Editor (frontend `components/blog/`): artists get headings, emphasis and lists (`ARTIST_BODY_TOOLS`); links, images, H4 and tables are admin-only buttons. Drafts auto-save to `localStorage`.
 - Without migration 0018, writes drop the SEO columns (`_is_missing_column` retry) and old-slug lookups are skipped.
 
 **Publish-credit model**: every artist gets exactly **one free article, lifetime** (not
@@ -926,6 +930,16 @@ python migration/ingest_royalty_report.py "migration/reports/YYYY-MM.xlsx" \
 
 ## Deploy
 
+**Git remotes (both repos live under the `tunefry-dotcom` GitHub org, not a personal account):**
+
+| Repo | Local path | `origin` |
+|---|---|---|
+| Backend | `C:\Users\ViditVaibhav\Desktop\tunefry backend\backend1` | https://github.com/tunefry-dotcom/backend1.git |
+| Frontend | `C:\Users\ViditVaibhav\Desktop\tunefry frontend\TUNEFRY-FRONTEND` | https://github.com/tunefry-dotcom/TUNEFRY-FRONTEND.git |
+
+Both deploy from `main`. Push the backend before the frontend when a change spans both.
+Push auth comes from Git Credential Manager on this machine. A `403 Permission to tunefry-dotcom/<repo>.git denied to <user>` means the **signed-in GitHub account** lacks Write on that repo, not that the remote is wrong. Fix it by granting that account Write, or clear the saved login (`printf "protocol=https\nhost=github.com\n\n" | git credential reject`) and sign in as an account that has access.
+
 - **Backend**: `Dockerfile` + `render.yaml` → Render web service. Push to
   `main` → auto-deploy. All secrets set in Render dashboard.
 - **Frontend**: Vercel; all routes rewrite to `index.html` (SPA). Backend base
@@ -935,7 +949,9 @@ python migration/ingest_royalty_report.py "migration/reports/YYYY-MM.xlsx" \
 
 ## Claude Code hooks (`.claude/`)
 
-Hooks wired in `.claude/settings.json` that fire automatically during Claude Code sessions:
+Hooks wired in `.claude/settings.json` that fire automatically during Claude Code sessions.
+**Local-only since 2026-12-25:** `.claude/*.sh` and `.claude/settings*.json` are gitignored and were
+untracked — a fresh clone has no hooks; copy them in by hand. `.claude/skills/` stays tracked.
 
 | Hook | File | Fires on | What it does |
 |------|------|----------|-------------|
