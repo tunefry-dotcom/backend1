@@ -124,6 +124,12 @@ class Settings(BaseSettings):
     def razorpay_enabled(self) -> bool:
         return bool(self.razorpay_key_id and self.razorpay_key_secret)
 
+    # IndexNow (tells Bing/Yandex about new posts). Public by design, not a secret:
+    # the frontend serves it at https://www.tunefry.com/<key>.txt, so change both together.
+    indexnow_key: str = Field(
+        default="da40bcb546ad03e4974b214b962b8c6a", validation_alias="INDEXNOW_KEY"
+    )
+
     # OpenAI (Tunefry Daily blog — admin-triggered draft rewriting only).
     openai_api_key: str = Field(default="", validation_alias="OPENAI_API_KEY")
     openai_model: str = Field(default="gpt-4o-mini", validation_alias="OPENAI_MODEL")

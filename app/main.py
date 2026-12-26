@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
 from typing import AsyncIterator
 
 from fastapi import FastAPI
@@ -20,6 +21,7 @@ from app.modules.billing.service import expire_due_subscriptions
 from app.modules.blog.router import router as blog_router
 from app.modules.earnings.router import router as earnings_router
 from app.modules.home.router import router as home_router
+from app.modules.indexing.service import submit_changes
 from app.modules.media.router import router as media_router
 from app.modules.notifications.router import router as notifications_router
 from app.modules.profile.router import router as profile_router
@@ -31,6 +33,8 @@ from app.modules.submissions.router import router as submissions_router
 _log = logging.getLogger(__name__)
 
 _EXPIRY_SWEEP_SECONDS = 6 * 60 * 60
+_INDEXNOW_SECONDS = 10 * 60
+_INDEXNOW_STARTUP_LOOKBACK = timedelta(hours=1)  # covers posts published around a restart
 
 
 async def _expiry_sweeper() -> None:
@@ -50,15 +54,38 @@ async def _expiry_sweeper() -> None:
         await asyncio.sleep(_EXPIRY_SWEEP_SECONDS)
 
 
+async def _indexnow_submitter() -> None:
+    """Every 10 minutes, tell search engines about posts and reviews that changed.
+
+    Never raises. After a failure `since` stays put, so the next tick retries.
+    """
+    since = datetime.now(timezone.utc) - _INDEXNOW_STARTUP_LOOKBACK
+    while True:
+        now = datetime.now(timezone.utc)
+        try:
+            sent = await run_in_threadpool(submit_changes, since, now)
+            since = now
+            if sent:
+                _log.info("indexnow: %d URL(s) submitted", sent)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            _log.warning("indexnow submit failed: %s", exc)
+        await asyncio.sleep(_INDEXNOW_SECONDS)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     # Expose frontend_url on app.state so Jinja2 templates can reference it.
     _app.state.frontend_url = settings.frontend_url
-    sweeper = asyncio.create_task(_expiry_sweeper())
+    tasks = [asyncio.create_task(_expiry_sweeper())]
+    if settings.env == "production":
+        tasks.append(asyncio.create_task(_indexnow_submitter()))
     try:
         yield
     finally:
-        sweeper.cancel()
+        for task in tasks:
+            task.cancel()
 
 
 def create_app() -> FastAPI:

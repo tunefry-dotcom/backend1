@@ -636,6 +636,13 @@ def list_public_posts(*, category: Optional[str], q: Optional[str] = None, page:
     }
 
 
+def list_live_post_dates() -> list[dict[str, Any]]:
+    """Slug and dates of every post the public can open right now."""
+    svc = get_service_client()
+    res = svc.table(_TABLE).select("slug,published_at,updated_at").eq("status", "approved").execute()
+    return _visible(res.data or [])
+
+
 def get_post_by_slug(slug: str) -> Optional[dict[str, Any]]:
     svc = get_service_client()
     res = svc.table(_TABLE).select("*").eq("slug", slug).eq("status", "approved").limit(1).execute()
