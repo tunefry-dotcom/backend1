@@ -102,6 +102,21 @@ python -m unittest discover -s tests -v
 - `referrals/settings.py` holds the admin-editable commission % (migration
   `0020_referral_settings.sql`, falls back to 10%). Tests that call `credit_referral` patch
   `referral_settings.commission_rate` so they stay offline.
+- **Withdrawn is derived, not counted (2026-12-29, migration `0022_withdrawn_baseline.sql`)**:
+  `total_withdrawn = artist_balances.withdrawn_baseline + Σ(paid withdrawal_requests)`, worked
+  out by `earnings.service.compute_balance()` on every recompute. `withdrawn_baseline IS NULL`
+  (or column missing) = keep using the stored total, which `add_to_total_withdrawn()` maintains.
+  Deleting a *paid* request must go through `keep_paid_amount_withdrawn()` first. Ledger reads
+  raise on any error except a missing table, so a DB blip never saves a wrong balance.
+  Why: payouts marked paid on 2026-12-16, before the 12-08 fix was pushed, were never counted
+  (repaired by `migration/repair_paid_withdrawals_20261229.py`). A commit is not a deploy.
+- **Excel import is preview-then-save (2026-12-29)**: `POST /admin/song-stats/import` with
+  `preview=true` writes nothing and returns new / changed / same rows, balance before → after and a
+  `fingerprint`; sending that back with the save applies exactly what was shown (409 if data or
+  rate moved). Identical rows are never rewritten; titles reuse the saved spelling (the unique
+  key is case-sensitive); saved rows missing from the file are reported, never deleted, because
+  one month is often spread over several files. Owner's rule: different amounts are shown, then
+  **replaced**, never added. Logic: `admin/stats_import.py` (pure); UI: `ImportPreview.jsx`.
 - `admin/email_migration.py` renames a user's email across every email-keyed table with
   rollback; add any new email-keyed table to `SIMPLE_TABLES`/`KEYED_TABLES` there.
 - `.env` points at the real Supabase project: a test that reaches an unpatched
@@ -612,6 +627,7 @@ All migrations are SQL files run once manually in Supabase SQL editor:
 | `0018_blog_seo.sql` | Additive + idempotent: `blog_posts.focus_keyword`, `meta_description` (CHECK ≤160), `image_alt`, `previous_slugs text[] default '{}'` + GIN index. Run manually in the Supabase SQL editor; until then the API degrades (SEO fields not stored, old slugs don't redirect). |
 | `0016_subscription_amount_paid.sql` | Additive: `subscriptions.amount_paid_inr numeric` + `discount_pct integer` (what the buyer actually paid after the Diwali offer). Idempotent (`add column if not exists`). |
 | `0017_artist_reviews.sql` | `public.artist_reviews` — home flip cards (`kind='showcase'`: track link/name, `cover_image_key`, genre, city, `video_key`/`video_content_type`/`video_duration_s`) and quote cards (`kind='quote'`: `artist_spotify_url`, `artist_image_key`, role) sharing `slug` (UNIQUE, `{artist}-tunefry-review`), `is_published`, `sort_order`, `review_text`, `rating` (1–5, nullable), `published_at`. Index `(kind, is_published, sort_order)`. RLS: anon/authenticated read published rows only; service-role writes. Idempotent. Until it is run, public `/reviews` returns `[]` and the home page shows its fallbacks. |
+| `0022_withdrawn_baseline.sql` | `artist_balances.withdrawn_baseline NUMERIC(20,10) DEFAULT 0` — withdrawals from before the in-app payout list. Filled once as `total_withdrawn − Σ(paid requests)`, NULL where negative. Run manually; until then the old counter behaviour applies. |
 | `0019_plan_pricing_and_offers.sql` | Additive + idempotent. `public.plan_pricing` (`plan` PK, `price_inr`, seeded with today's prices) and `public.pricing_offers` (`id`, `name`, `label`, `enabled`, `starts_at`/`ends_at` CHECK `ends_at > starts_at`, `prices jsonb` plan→offer price). RLS on, no policies — service-role only. Until it is run, `billing/pricing.py` falls back to the prices hardcoded in `billing/plans.py` and no offer. |
 
 RLS summary:

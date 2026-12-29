@@ -10,6 +10,7 @@ run a live SUM over raw streams, only over a single artist's own rows.
 
 from __future__ import annotations
 
+import logging
 from collections import defaultdict
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
@@ -17,6 +18,8 @@ from typing import Any, Optional
 
 from app.core.supabase_client import get_service_client
 from app.modules.earnings.matching import match_titles
+
+_log = logging.getLogger(__name__)
 
 MIN_WITHDRAWAL = Decimal("1500")
 
@@ -51,6 +54,7 @@ def _fetch_song_stats(email: str) -> list[dict[str, Any]]:
             .select("submission_id,song_title,artist_name,platform,platform_group,"
                     "period_month,period_year,streams,revenue")
             .eq("user_email", email)
+            .order("id")  # stable pages: without it rows can repeat or go missing
             .range(start, start + 999)
             .execute()
         )
@@ -62,8 +66,16 @@ def _fetch_song_stats(email: str) -> list[dict[str, Any]]:
     return rows
 
 
+def _is_missing_table(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return "pgrst205" in msg or "does not exist" in msg or "schema cache" in msg
+
+
 def _sum_referral_earnings(svc: Any, email: str) -> Decimal:
-    """Sum public.referral_earnings for this email (0 if the table doesn't exist yet)."""
+    """Sum public.referral_earnings for this email (0 if the table doesn't exist yet).
+
+    Any other error is raised: reading "failed" as "none" would save a wrong balance.
+    """
     try:
         res = (
             svc.table("referral_earnings")
@@ -72,7 +84,9 @@ def _sum_referral_earnings(svc: Any, email: str) -> Decimal:
             .execute()
         )
         return sum((_dec(r["amount"]) for r in (res.data or [])), Decimal("0"))
-    except Exception:
+    except Exception as exc:
+        if not _is_missing_table(exc):
+            raise
         return Decimal("0")
 
 
@@ -81,6 +95,7 @@ def _sum_balance_adjustments(svc: Any, email: str) -> Decimal:
 
     Signed ledger: positive rows are admin credits, negative rows are admin
     debits — same immutable-audit-row model as referral_earnings above.
+    Raises on any error other than a missing table, for the same reason.
     """
     try:
         res = (
@@ -90,23 +105,24 @@ def _sum_balance_adjustments(svc: Any, email: str) -> Decimal:
             .execute()
         )
         return sum((_dec(r["amount"]) for r in (res.data or [])), Decimal("0"))
-    except Exception:
+    except Exception as exc:
+        if not _is_missing_table(exc):
+            raise
         return Decimal("0")
 
 
-def recompute_balance(email: str) -> dict[str, Any]:
-    """Recompute artist_balances from scratch after any song_stats/referral/adjustment mutation.
+def compute_balance(email: str, *, extra_earned: Decimal = Decimal("0")) -> dict[str, Decimal]:
+    """Work out an artist's balance from the ledgers, without writing it.
 
     Sums total_earned from all song_stats rows plus any referral commissions
     credited to this email (migration 0010) plus any manual admin balance
-    adjustments (migration 0012), preserves total_withdrawn (encodes
-    withdrawn_baseline.json + paid requests — cannot be re-derived here), then
-    subtracts pending withdrawal requests for available_balance.
+    adjustments (migration 0012) plus ``extra_earned`` (what-if amount for the
+    import preview), then subtracts withdrawn and pending requests.
 
-    Invariant: total_withdrawn = legacy baseline + Σ(paid requests). Paid
-    requests are NOT subtracted here, so review_withdrawal must add the amount
-    via add_to_total_withdrawn() at mark-paid time — otherwise every later
-    recompute resurrects already-paid money into available_balance.
+    total_withdrawn = withdrawn_baseline (migration 0022) + Σ(paid requests),
+    derived every time so a missed step at mark-paid time cannot hand paid money
+    back. Where the baseline is NULL or the column is missing, the stored
+    total_withdrawn is used and add_to_total_withdrawn() must keep it current.
     """
     svc = get_service_client()
 
@@ -117,6 +133,7 @@ def recompute_balance(email: str) -> dict[str, Any]:
             svc.table("song_stats")
             .select("revenue")
             .eq("user_email", email)
+            .order("id")
             .range(start, start + 999)
             .execute()
         )
@@ -130,6 +147,7 @@ def recompute_balance(email: str) -> dict[str, Any]:
         sum((_dec(r["revenue"]) for r in rows), Decimal("0"))
         + _sum_referral_earnings(svc, email)
         + _sum_balance_adjustments(svc, email)
+        + extra_earned
     )
 
     # NOT .maybe_single() — PostgREST returns 406 (not 200-with-empty-body) for
@@ -140,49 +158,76 @@ def recompute_balance(email: str) -> dict[str, Any]:
     # never raises on zero rows.
     bal_res = (
         svc.table("artist_balances")
-        .select("total_withdrawn")
+        .select("*")  # not by name: withdrawn_baseline may not exist yet
         .eq("user_email", email)
         .limit(1)
         .execute()
     )
-    bal_rows = bal_res.data or []
-    total_withdrawn = _dec(bal_rows[0]["total_withdrawn"]) if bal_rows else Decimal("0")
+    bal_row = (bal_res.data or [{}])[0]
 
-    pending_res = (
+    # One read for both statuses, so a request being marked paid right now is
+    # seen as either pending or paid, never as neither.
+    requests = (
         svc.table("withdrawal_requests")
-        .select("amount")
+        .select("amount,status")
         .eq("user_email", email)
-        .eq("status", "pending")
         .execute()
-    )
-    pending = sum(_dec(r["amount"]) for r in (pending_res.data or []))
+    ).data or []
 
-    avail = max(Decimal("0"), total_earned - total_withdrawn - pending)
+    def _requested(status: str) -> Decimal:
+        return sum((_dec(r["amount"]) for r in requests if r.get("status") == status), Decimal("0"))
+
+    baseline = bal_row.get("withdrawn_baseline")
+    total_withdrawn = (_dec(bal_row.get("total_withdrawn")) if baseline is None
+                       else _dec(baseline) + _requested("paid"))
+    available = max(Decimal("0"), total_earned - total_withdrawn - _requested("pending"))
+    return {"total_earned": total_earned, "total_withdrawn": total_withdrawn,
+            "available_balance": available}
+
+
+def recompute_balance(email: str) -> dict[str, Any]:
+    """Recalculate and save artist_balances after any earnings or payout change."""
+    figures = compute_balance(email)
+    svc = get_service_client()
 
     svc.table("artist_balances").upsert(
         {
             "user_email": email,
-            "total_earned": str(total_earned),
-            "total_withdrawn": str(total_withdrawn),
-            "available_balance": str(avail),
+            **{k: str(v) for k, v in figures.items()},
             "last_updated": datetime.now(timezone.utc).isoformat(),
         },
         on_conflict="user_email",
     ).execute()
 
-    return {
-        "total_earned": _money(total_earned),
-        "total_withdrawn": _money(total_withdrawn),
-        "available_balance": _money(avail),
-    }
+    return {k: _money(v) for k, v in figures.items()}
+
+
+def keep_paid_amount_withdrawn(email: str, amount: Decimal) -> None:
+    """Call before deleting a PAID request: moves its amount into the baseline.
+
+    Withdrawn is summed from the paid requests, so deleting one would otherwise
+    hand that money back. No-op without a baseline (the stored total keeps it).
+    """
+    svc = get_service_client()
+    res = svc.table("artist_balances").select("*").eq("user_email", email).limit(1).execute()
+    baseline = (res.data or [{}])[0].get("withdrawn_baseline")
+    if baseline is not None:
+        svc.table("artist_balances").update(
+            {"withdrawn_baseline": str(_dec(baseline) + amount)}
+        ).eq("user_email", email).execute()
 
 
 def add_to_total_withdrawn(email: str, amount: Decimal) -> None:
-    """Count a just-paid withdrawal in artist_balances.total_withdrawn."""
+    """Count a just-paid withdrawal in artist_balances.total_withdrawn.
+
+    Only for wallets without a withdrawn_baseline; the others derive it.
+    """
     svc = get_service_client()
-    res = (svc.table("artist_balances").select("total_withdrawn")
+    res = (svc.table("artist_balances").select("*")
            .eq("user_email", email).limit(1).execute())
     rows = res.data or []
+    if rows and rows[0].get("withdrawn_baseline") is not None:
+        return
     current = _dec(rows[0].get("total_withdrawn")) if rows else Decimal("0")
     new_total = str(current + amount)
     now = datetime.now(timezone.utc).isoformat()
@@ -343,7 +388,10 @@ def get_earnings_summary(email: str, months: Optional[int] = None) -> dict[str, 
     # recompute_balance) — otherwise available_balance and total_revenue
     # would disagree on the same dashboard.
     if not months:
-        total_revenue += _sum_referral_earnings(get_service_client(), email)
+        try:
+            total_revenue += _sum_referral_earnings(get_service_client(), email)
+        except Exception as exc:  # display only: show the page without it
+            _log.warning("referral earnings unavailable for the summary: %s", exc)
 
     balance = get_balance(email)
     return {

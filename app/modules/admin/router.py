@@ -24,6 +24,8 @@ from app.core.email import send_email, submission_review_email_html
 from app.core.r2_client import delete_keys, object_exists, presign_get, upload_bytes
 from app.core.supabase_client import get_service_client
 from app.modules.admin import email_migration
+from app.modules.admin import stats_import
+from app.modules.admin.stats_import import norm_title as _norm_title
 from app.modules.billing import pricing as pricing_svc
 from app.modules.billing.plans import Plan, get_spec
 from app.modules.billing.service import assign_plan, effective_plan
@@ -44,7 +46,14 @@ from app.modules.blog.schemas import (
 from app.modules.blog.service import ReviewError, SlugTaken
 from app.modules.home import service as home_service
 from app.modules.home.schemas import HomeContent
-from app.modules.earnings.service import add_to_total_withdrawn, get_balance, recompute_balance
+from app.modules.earnings.service import (
+    _MONTH_ORDER,
+    add_to_total_withdrawn,
+    compute_balance,
+    get_balance,
+    keep_paid_amount_withdrawn,
+    recompute_balance,
+)
 from app.modules.profile import service as profile_service
 from app.modules.referrals import settings as referral_settings
 from app.modules.referrals.service import credit_referral
@@ -584,10 +593,10 @@ async def review_withdrawal(request_id: str, body: WithdrawalReviewBody) -> dict
     update is conditional on status='pending' so two concurrent reviews can't
     both apply.
 
-    Paid: the amount is added to total_withdrawn. recompute_balance only
-    subtracts *pending* requests, so without this a paid amount would be
-    resurrected into available_balance by the next recompute (the 2026-12
-    double-payout incident). Declined: the amount was reserved (zeroed out of
+    Paid: recompute_balance counts every paid request as withdrawn; wallets
+    without a withdrawn_baseline (migration 0022) need the explicit add, or the
+    next recompute would hand the money back (the 2026-12 double-payout
+    incident). Declined: the amount was reserved (zeroed out of
     available_balance) but never added to total_withdrawn, so recompute
     releases it back once the row leaves "pending".
     """
@@ -654,6 +663,8 @@ async def delete_withdrawal(request_id: str) -> dict:
             "available_balance": str(new_balance),
             "last_updated": datetime.now(timezone.utc).isoformat(),
         }).eq("user_email", email).execute()
+    elif row.get("status") == "paid":
+        keep_paid_amount_withdrawn((row.get("user_email") or "").lower(), _to_decimal(row.get("amount")))
 
     svc.table("withdrawal_requests").delete().eq("id", request_id).execute()
     return {"ok": True, "deleted": request_id}
@@ -1452,6 +1463,7 @@ async def get_artist_earnings(
                 .select("id,user_email,song_title,artist_name,platform,platform_group,"
                         "period_month,period_year,streams,revenue,submission_id")
                 .eq("user_email", email)
+                .order("id")
                 .range(start, start + 999)
                 .execute()
             )
@@ -1802,10 +1814,6 @@ _MAX_IMPORT_ROWS = 20_000
 _REQUIRED_IMPORT_HEADERS = ("song", "streams", "revenue", "month", "year", "platform")
 
 
-def _norm_title(s: str) -> str:
-    return re.sub(r"\s+", " ", (s or "").strip().lower())
-
-
 def _to_int(v: Any) -> int:
     return int(float(v))
 
@@ -2148,16 +2156,62 @@ async def delete_pricing_offer(offer_id: str) -> dict:
         raise _pricing_db_error(exc) from exc
 
 
+_PREVIEW_LIST_LIMIT = 200
+
+
+def _import_preview(
+    comparison: dict[str, Any], fingerprint: str, rate: Decimal,
+    before: dict[str, Any], after: dict[str, Decimal], warnings: list[str],
+) -> dict[str, Any]:
+    """JSON for the admin's "check before saving" screen. Money rounded to paise."""
+    def _rs(v: Any) -> float:
+        return float(Decimal(str(v or 0)).quantize(Decimal("0.01")))
+
+    entries = [*comparison["new"], *comparison["same"], *comparison["changed"]]
+    missing = comparison["not_in_file"]
+    return {
+        "preview": True,
+        "fingerprint": fingerprint,
+        "already_uploaded": not comparison["new"] and not comparison["changed"],
+        "usd_to_inr": float(rate),
+        "months": [f"{m} {y}" for y, _, m in sorted(
+            {(e["year"], _MONTH_ORDER[e["month"]], e["month"]) for e in entries})],
+        "file": {"rows": len(entries), "streams": sum(e["streams"] for e in entries),
+                 "revenue": _rs(sum(e["revenue"] for e in entries))},
+        "rows_new": len(comparison["new"]),
+        "rows_same": len(comparison["same"]),
+        "rows_changed": len(comparison["changed"]),
+        "changed": [
+            {"song_title": e["song_title"], "platform": e["platform"], "month": e["month"], "year": e["year"],
+             "old_streams": e["old_streams"], "streams": e["streams"],
+             "old_revenue": _rs(e["old_revenue"]), "revenue": _rs(e["revenue"])}
+            for e in comparison["changed"][:_PREVIEW_LIST_LIMIT]
+        ],
+        "not_in_file": {"rows": len(missing), "revenue": _rs(sum(Decimal(str(r.get("revenue") or 0)) for r in missing)),
+                        "songs": sorted({r.get("song_title") or "" for r in missing})[:_PREVIEW_LIST_LIMIT]},
+        "balance_before": {k: before[k] for k in after},
+        "balance_after": {k: _rs(v) for k, v in after.items()},
+        "warnings": warnings,
+    }
+
+
 @router.post("/song-stats/import", dependencies=[Depends(_require_admin)])
 async def admin_import_song_stats(
     file: UploadFile = File(...),
     email: str = Form(...),
+    preview: Annotated[bool, Form()] = False,
+    fingerprint: Annotated[str, Form()] = "",
 ) -> dict:
     """Bulk-import one artist's monthly Excel royalty report into song_stats.
 
     Pure deterministic column parsing + matching — no AI/LLM involved anywhere.
     The USD -> INR rate always comes from the centrally-stored fx_rate_settings
     row (GET/PUT /admin/fx-rate) — it is never re-entered per upload.
+
+    ``preview=true`` writes nothing and returns what a save would do. Sending its
+    ``fingerprint`` back with the save guarantees exactly that is applied (409 if
+    the saved data or the rate moved in between). Rows already saved with the same
+    numbers are never rewritten, so repeating an upload is a no-op.
     """
     svc = get_service_client()
     email = email.lower().strip()
@@ -2206,17 +2260,28 @@ async def admin_import_song_stats(
     file_artist_names_norm = parsed["file_artist_names_norm"]
     first_file_artist_name = parsed["first_file_artist_name"]
 
-    # This artist's existing song_stats, fetched once (not per-row).
+    # All of this artist's rows: PostgREST caps a plain select at 1000.
+    existing_rows: list[dict] = []
     try:
-        existing_res = (
-            svc.table("song_stats")
-            .select("song_title,artist_name,submission_id")
-            .eq("user_email", email)
-            .execute()
-        )
-        existing_rows = existing_res.data or []
+        while True:
+            start = len(existing_rows)
+            batch = (
+                svc.table("song_stats")
+                .select("song_title,artist_name,submission_id,platform,"
+                        "period_month,period_year,streams,revenue")
+                .eq("user_email", email)
+                .order("id")
+                .range(start, start + 999)
+                .execute()
+            ).data or []
+            existing_rows.extend(batch)
+            if len(batch) < 1000:
+                break
     except Exception as exc:
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+
+    comparison = stats_import.compare_with_saved(groups, existing_rows, usd_to_inr)
+    current_fingerprint = stats_import.fingerprint(email, usd_to_inr, comparison)
 
     existing_titles: set[str] = set()
     title_to_submission: dict[str, Optional[str]] = {}
@@ -2228,6 +2293,28 @@ async def admin_import_song_stats(
             title_to_submission[norm] = r.get("submission_id")
         if not artist_name_on_file and r.get("artist_name"):
             artist_name_on_file = r["artist_name"]
+
+    warnings: list[str] = []
+    if artist_name_on_file and file_artist_names_norm:
+        if _norm_title(artist_name_on_file) not in file_artist_names_norm:
+            warnings.append(
+                f"File's ArtistName does not match the artist on record for {email} "
+                f"({artist_name_on_file!r}) — double-check this is the right artist."
+            )
+
+    if preview:
+        try:
+            after = compute_balance(email, extra_earned=stats_import.revenue_delta(comparison))
+        except Exception as exc:
+            raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+        return _import_preview(comparison, current_fingerprint, usd_to_inr,
+                               get_balance(email), after, warnings)
+
+    if fingerprint and fingerprint != current_fingerprint:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This artist's data changed since the preview. Choose the file again.",
+        )
 
     # Best-effort submission_id backfill for brand-new songs — same title
     # fallback admin_list_artist_submissions already uses.
@@ -2260,56 +2347,59 @@ async def admin_import_song_stats(
     total_streams = 0
     total_revenue_inr = Decimal("0")
 
-    for g in groups.values():
-        norm_title = _norm_title(g["song_title"])
+    for entry in (*comparison["new"], *comparison["same"], *comparison["changed"]):
+        norm_title = _norm_title(entry["song_title"])
         is_new = norm_title not in existing_titles
         (songs_new if is_new else songs_updated).add(norm_title)
 
-        submission_id = title_to_submission.get(norm_title) or submission_title_map.get(norm_title)
-        platform, platform_group = g["platform"], g["platform_group"]
-        revenue_inr = g["revenue_usd"] * usd_to_inr
+        total_streams += entry["streams"]
+        total_revenue_inr += entry["revenue"]
 
-        total_streams += g["streams"]
-        total_revenue_inr += revenue_inr
-
+    for entry in (*comparison["new"], *comparison["changed"]):
+        norm_title = _norm_title(entry["song_title"])
         rows_to_upsert.append({
             "user_email": email,
-            "song_title": g["song_title"],
+            "song_title": entry["song_title"],
             "artist_name": artist_name_for_insert,
-            "platform": platform,
-            "platform_group": platform_group,
-            "period_month": g["month"],
-            "period_year": g["year"],
-            "streams": g["streams"],
-            "revenue": str(revenue_inr),
-            "submission_id": submission_id,
+            "platform": entry["platform"],
+            "platform_group": entry["group"]["platform_group"],
+            "period_month": entry["month"],
+            "period_year": entry["year"],
+            "streams": entry["streams"],
+            "revenue": str(entry["revenue"]),
+            "submission_id": title_to_submission.get(norm_title) or submission_title_map.get(norm_title),
             "updated_at": now,
         })
 
+    upserted_rows: list[dict] = []
+    if rows_to_upsert:
+        try:
+            res = svc.table("song_stats").upsert(
+                rows_to_upsert,
+                on_conflict="user_email,song_title,platform,period_month,period_year",
+            ).execute()
+            upserted_rows = res.data or []
+        except Exception as exc:
+            raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+
+    # Also when nothing was written: finishes an earlier upload whose recalculation failed.
     try:
-        res = svc.table("song_stats").upsert(
-            rows_to_upsert,
-            on_conflict="user_email,song_title,platform,period_month,period_year",
-        ).execute()
-        upserted_rows = res.data or []
+        balance = recompute_balance(email)
     except Exception as exc:
-        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
-
-    balance = recompute_balance(email)
-
-    warnings: list[str] = []
-    if artist_name_on_file and file_artist_names_norm:
-        if _norm_title(artist_name_on_file) not in file_artist_names_norm:
-            warnings.append(
-                f"File's ArtistName does not match the artist on record for {email} "
-                f"({artist_name_on_file!r}) — double-check this is the right artist."
-            )
+        _log.error("import saved for %s but balance recompute failed: %s", email, exc)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Rows were saved but the balance could not be updated. Upload the same file again to finish.",
+        ) from exc
 
     return {
         "imported": {
             "songs_new": len(songs_new),
             "songs_updated": len(songs_updated),
             "rows_written": len(rows_to_upsert),
+            "rows_new": len(comparison["new"]),
+            "rows_changed": len(comparison["changed"]),
+            "rows_same": len(comparison["same"]),
             "total_streams": total_streams,
             "total_revenue_inr": float(total_revenue_inr.quantize(Decimal("0.01"))),
         },

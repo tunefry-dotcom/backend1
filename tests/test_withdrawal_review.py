@@ -102,5 +102,48 @@ class ReviewWithdrawalTests(unittest.TestCase):
             self.assertFalse(hasattr(bal, "last_update"), f"balance touched for {prior}")
 
 
+def _baseline_client(status: str, baseline="2000", stored="2000"):
+    client = _client(status=status, withdrawn=stored)
+    client.table("artist_balances")._data[0]["withdrawn_baseline"] = baseline
+    return client
+
+
+class WithdrawnBaselineTests(unittest.TestCase):
+    """Migration 0022: withdrawn = baseline + paid requests, whatever is stored."""
+
+    def _recompute(self, client):
+        with patch.object(earnings_service, "get_service_client", return_value=client):
+            return earnings_service.recompute_balance(EMAIL)
+
+    def test_paid_request_missed_by_the_stored_total_still_counts(self):
+        client = _baseline_client("paid", stored="2000")  # the 2026-12-16 state
+        for _ in range(2):
+            self.assertEqual(self._recompute(client),
+                             {"total_earned": 10000.0, "total_withdrawn": 6000.0, "available_balance": 4000.0})
+
+    def test_marking_paid_counts_once(self):
+        res = _review(_baseline_client("pending"), "paid")
+        self.assertEqual(res["balance"]["total_withdrawn"], 6000.0)
+        self.assertEqual(res["balance"]["available_balance"], 4000.0)
+
+    def test_null_baseline_keeps_the_stored_total(self):
+        self.assertEqual(self._recompute(_baseline_client("paid", None, "3537.92"))["total_withdrawn"], 3537.92)
+
+    def test_deleting_a_paid_request_does_not_return_the_money(self):
+        client = _baseline_client("paid")
+        with patch.object(admin_router, "get_service_client", return_value=client), \
+             patch.object(earnings_service, "get_service_client", return_value=client):
+            asyncio.run(admin_router.delete_withdrawal("w1"))
+        client.table("withdrawal_requests")._data = []
+        self.assertEqual(self._recompute(client)["available_balance"], 4000.0)
+
+    def test_failed_ledger_read_leaves_the_saved_balance_alone(self):
+        client = _baseline_client("paid")
+        with patch.object(client.table("balance_adjustments"), "execute", side_effect=RuntimeError("timeout")):
+            with self.assertRaises(RuntimeError):
+                self._recompute(client)
+        self.assertFalse(hasattr(client.table("artist_balances"), "last_upsert"))
+
+
 if __name__ == "__main__":
     unittest.main()

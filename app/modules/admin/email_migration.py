@@ -87,11 +87,18 @@ def _move_artist_balance(svc: Any, old: str, new: str) -> int:
     if not new_row:
         svc.table("artist_balances").update({"user_email": new}).eq("user_email", old).execute()
         return 1
-    # Merge: total_withdrawn is the part recompute_balance cannot re-derive.
+    # Merge the parts recompute_balance cannot re-derive.
     from decimal import Decimal
 
     merged = Decimal(str(new_row.get("total_withdrawn") or 0)) + Decimal(str(old_row.get("total_withdrawn") or 0))
-    svc.table("artist_balances").update({"total_withdrawn": str(merged)}).eq("user_email", new).execute()
+    patch: dict[str, Any] = {"total_withdrawn": str(merged)}
+    if "withdrawn_baseline" in new_row:  # migration 0022
+        baselines = (new_row["withdrawn_baseline"], old_row.get("withdrawn_baseline"))
+        # One side not derivable -> neither is the sum; fall back to total_withdrawn.
+        patch["withdrawn_baseline"] = (
+            None if None in baselines else str(sum(Decimal(str(b)) for b in baselines))
+        )
+    svc.table("artist_balances").update(patch).eq("user_email", new).execute()
     svc.table("artist_balances").delete().eq("user_email", old).execute()
     return 1
 
